@@ -55,6 +55,15 @@ async function fetchCompany(companyId: string): Promise<Company | null> {
   return (data as Company | null) ?? null
 }
 
+/**
+ * Updater de setState que conserva el objeto anterior si el nuevo tiene el mismo
+ * contenido: evita re-renders innecesarios al refrescar en silencio.
+ */
+function keepIfSame<T>(next: T) {
+  return (prev: T): T =>
+    JSON.stringify(prev) === JSON.stringify(next) ? prev : next
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null)
   const [profile, setProfile] = useState<Profile | null>(null)
@@ -67,30 +76,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // cambia de cuenta (o se cierra sesión) y no mostrar info del usuario anterior.
   const loadedUserId = useRef<string | undefined>(undefined)
 
-  async function loadProfileFor(userId: string | undefined) {
+  /**
+   * Carga perfil, empresa y suscripción del usuario.
+   *
+   * `silent` (mismo usuario, p. ej. al volver a la pestaña o al refrescar el
+   * token): NO activa profileLoading, porque App muestra "Cargando" con ese flag
+   * y eso desmonta toda la app, borrando lo que el usuario estaba escribiendo en
+   * un formulario. Además, si una consulta falla (p. ej. sin internet al volver)
+   * se conservan los datos que ya había en vez de dejar al usuario "sin acceso".
+   */
+  async function loadProfileFor(
+    userId: string | undefined,
+    { silent = false }: { silent?: boolean } = {}
+  ) {
     if (!userId) {
       setProfile(null)
       setCompany(null)
       setSubscription(null)
       return
     }
-    setProfileLoading(true)
+    if (!silent) setProfileLoading(true)
     try {
       const p = await fetchProfile(userId)
-      setProfile(p)
+      if (silent && !p) return
+      setProfile(keepIfSame(p))
       if (p?.company_id) {
         const [c, sub] = await Promise.all([
           fetchCompany(p.company_id),
           getCompanySubscription(p.company_id),
         ])
-        setCompany(c)
-        setSubscription(sub)
+        if (!silent || c) setCompany(keepIfSame(c))
+        if (!silent || sub) setSubscription(keepIfSame(sub))
       } else {
         setCompany(null)
         setSubscription(null)
       }
     } finally {
-      setProfileLoading(false)
+      if (!silent) setProfileLoading(false)
     }
   }
 
@@ -108,13 +130,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Si cambió el usuario (login de otra cuenta o cierre de sesión), se
       // vacía todo el caché de datos para no filtrar información entre cuentas.
       const newUserId = s?.user?.id
-      if (newUserId !== loadedUserId.current) {
+      const userChanged = newUserId !== loadedUserId.current
+      if (userChanged) {
         qc.clear()
         void clearPersistedCache() // no dejar datos de la cuenta anterior en el dispositivo
         loadedUserId.current = newUserId
       }
-      setSession(s)
-      loadProfileFor(s?.user.id)
+      // Supabase emite SIGNED_IN cada vez que la pestaña vuelve a estar visible
+      // (cambiar de app en el teléfono o de ventana en el computador) y
+      // TOKEN_REFRESHED al renovar el token. Para el MISMO usuario se refresca
+      // en silencio, sin desmontar la app ni perder formularios a medio llenar.
+      setSession((prev) =>
+        prev?.access_token === s?.access_token && prev?.user.id === s?.user.id
+          ? prev
+          : s
+      )
+      loadProfileFor(s?.user.id, { silent: !userChanged })
     })
     return () => {
       active = false
@@ -146,8 +177,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSubscription(null)
   }
 
+  // Refresco en silencio (p. ej. al volver de pagar con Flow): no desmonta la app.
   async function reloadProfile() {
-    await loadProfileFor(session?.user.id)
+    await loadProfileFor(session?.user.id, { silent: true })
   }
 
   return (
