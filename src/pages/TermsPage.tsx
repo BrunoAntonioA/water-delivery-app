@@ -1,6 +1,7 @@
 import { useNavigate } from 'react-router-dom'
 import { Logo } from '../components/Logo'
 import { Button } from '../components/ui'
+import { CONTACT_EMAIL } from '../lib/contact'
 
 /**
  * Términos y Condiciones + Política de Privacidad (incluye la declaración de
@@ -56,9 +57,9 @@ export default function TermsPage() {
               <strong>78.476.999-2</strong>, contacto{' '}
               <a
                 className="text-sky-600 hover:underline"
-                href="mailto:bruno.aguilar.b@gmail.com"
+                href={`mailto:${CONTACT_EMAIL}`}
               >
-                bruno.aguilar.b@gmail.com
+                {CONTACT_EMAIL}
               </a>
               .
             </p>
@@ -177,9 +178,9 @@ export default function TermsPage() {
               a{' '}
               <a
                 className="text-sky-600 hover:underline"
-                href="mailto:bruno.aguilar.b@gmail.com"
+                href={`mailto:${CONTACT_EMAIL}`}
               >
-                bruno.aguilar.b@gmail.com
+                {CONTACT_EMAIL}
               </a>
               . Si eres cliente de una empresa usuaria, dirige tu solicitud a esa
               empresa (responsable de tus datos).
@@ -208,9 +209,9 @@ export default function TermsPage() {
               relevantes. Para cualquier consulta:{' '}
               <a
                 className="text-sky-600 hover:underline"
-                href="mailto:bruno.aguilar.b@gmail.com"
+                href={`mailto:${CONTACT_EMAIL}`}
               >
-                bruno.aguilar.b@gmail.com
+                {CONTACT_EMAIL}
               </a>{' '}
               · WhatsApp{' '}
               <a

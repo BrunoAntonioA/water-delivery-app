@@ -3,6 +3,7 @@ import { SUBSCRIPTION_STATUS_LABELS } from '../types/billing'
 import { Button } from './ui'
 import { FlowCheckout } from './FlowCheckout'
 import { Logo } from './Logo'
+import { CONTACT_EMAIL } from '../lib/contact'
 
 /**
  * Pantalla de bloqueo cuando la empresa no tiene una suscripción vigente
@@ -68,7 +69,7 @@ export function BillingWall({
               Activar por WhatsApp
             </a>
             <a
-              href="mailto:bruno.aguilar.b@gmail.com?subject=Activar%20plan"
+              href={`mailto:${CONTACT_EMAIL}?subject=Activar%20plan`}
               className="flex items-center justify-center gap-2 rounded-lg border border-slate-300 px-4 py-2.5 font-medium text-slate-700 transition-colors hover:bg-slate-50"
             >
               Escribir un correo
