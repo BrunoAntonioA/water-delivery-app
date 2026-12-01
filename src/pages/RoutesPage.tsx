@@ -15,6 +15,7 @@ import {
 import { useAuth } from '../lib/auth'
 import { formatDateOnly } from '../lib/format'
 import { Modal } from '../components/Modal'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import { DateRangeFilter } from '../components/DateRangeFilter'
 import {
   Button,
@@ -45,6 +46,9 @@ const emptyForm = (): RouteInput => ({
   driver_id: null,
   notes: '',
 })
+
+// Borrador del formulario de nueva ruta (ver lib/formDraft).
+const DRAFT = 'ruta'
 
 export default function RoutesPage() {
   const qc = useQueryClient()
@@ -80,12 +84,16 @@ export default function RoutesPage() {
 
   const [modalOpen, setModalOpen] = useState(false)
   const [form, setForm] = useState<RouteInput>(emptyForm())
+  // Estado con que se abrió el formulario (para saber si hay algo escrito).
+  const [baseline, setBaseline] = useState<RouteInput>(emptyForm())
+  useFormDraft(DRAFT, modalOpen ? 'new' : null, form, baseline)
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ['routes'] })
 
   const createMutation = useMutation({
     mutationFn: () => createRoute(form),
     onSuccess: () => {
+      clearDraft(DRAFT)
       invalidate()
       setModalOpen(false)
     },
@@ -147,8 +155,11 @@ export default function RoutesPage() {
     setClosingRoute(r)
   }
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
-    setForm(emptyForm())
+    const base = emptyForm()
+    setBaseline(base)
+    setForm(loadDraft<RouteInput>(DRAFT, 'new') ?? base)
     setModalOpen(true)
   }
 

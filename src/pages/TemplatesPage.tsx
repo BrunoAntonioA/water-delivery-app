@@ -9,6 +9,7 @@ import {
 import type { WhatsappTemplate } from '../types/db'
 import { TEMPLATE_PLACEHOLDERS } from '../lib/whatsapp'
 import { Modal } from '../components/Modal'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import {
   Button,
   Card,
@@ -27,6 +28,9 @@ interface FormState {
 
 const emptyForm: FormState = { name: '', content: '' }
 
+// Borrador del formulario de plantilla (ver lib/formDraft).
+const DRAFT = 'plantilla'
+
 export default function TemplatesPage() {
   const qc = useQueryClient()
   const { data: templates, isLoading } = useQuery({
@@ -37,6 +41,9 @@ export default function TemplatesPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<WhatsappTemplate | null>(null)
   const [form, setForm] = useState<FormState>(emptyForm)
+  // Estado con que se abrió el formulario (vacío o la plantilla guardada).
+  const [baseline, setBaseline] = useState<FormState>(emptyForm)
+  useFormDraft(DRAFT, modalOpen ? (editing?.id ?? 'new') : null, form, baseline)
 
   const invalidate = () =>
     qc.invalidateQueries({ queryKey: ['whatsapp_templates'] })
@@ -47,6 +54,7 @@ export default function TemplatesPage() {
         ? updateTemplate(editing.id, form.name.trim(), form.content)
         : createTemplate(form.name.trim(), form.content),
     onSuccess: () => {
+      clearDraft(DRAFT)
       invalidate()
       setModalOpen(false)
     },
@@ -57,15 +65,19 @@ export default function TemplatesPage() {
     onSuccess: invalidate,
   })
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
     setEditing(null)
-    setForm(emptyForm)
+    setBaseline(emptyForm)
+    setForm(loadDraft<FormState>(DRAFT, 'new') ?? emptyForm)
     setModalOpen(true)
   }
 
   function openEdit(t: WhatsappTemplate) {
+    const base: FormState = { name: t.name, content: t.content }
     setEditing(t)
-    setForm({ name: t.name, content: t.content })
+    setBaseline(base)
+    setForm(loadDraft<FormState>(DRAFT, t.id) ?? base)
     setModalOpen(true)
   }
 

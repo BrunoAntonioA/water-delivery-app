@@ -20,6 +20,8 @@ import { useOnlineStatus } from '../lib/useOnlineStatus'
 import { ClientCombobox } from '../components/ClientCombobox'
 import { QuickClientForm } from '../components/QuickClientForm'
 import { Modal } from '../components/Modal'
+import { ClearFormButton } from '../components/ClearFormButton'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import { PAYMENT_LABELS } from '../components/StatusBadge'
 import {
   Button,
@@ -35,6 +37,43 @@ import {
 interface DraftLine {
   product_id: string
   quantity: number
+}
+
+// Borrador del formulario de prepago (ver lib/formDraft): lo editable del
+// formulario, con las claves siempre en este orden.
+const DRAFT = 'prepago'
+
+interface PrepaymentForm {
+  clientId: string
+  lines: DraftLine[]
+  amount: number
+  amountTouched: boolean
+  method: PaymentMethod | ''
+  notes: string
+}
+
+const emptyPrepaymentForm = (clientId: string): PrepaymentForm => ({
+  clientId,
+  lines: [{ product_id: '', quantity: 1 }],
+  amount: 0,
+  amountTouched: false,
+  method: '',
+  notes: '',
+})
+
+/** Datos de un prepago existente, en el formato del formulario. */
+function prepaymentToForm(p: Prepayment): PrepaymentForm {
+  return {
+    clientId: p.client_id,
+    lines: p.items.map((it) => ({
+      product_id: it.product_id,
+      quantity: it.quantity,
+    })),
+    amount: Number(p.total),
+    amountTouched: true,
+    method: p.payments[0]?.method ?? '',
+    notes: p.notes ?? '',
+  }
 }
 
 type StatusFilter = 'active' | 'all'
@@ -110,6 +149,33 @@ export default function PrepaymentsPage() {
   const [method, setMethod] = useState<PaymentMethod | ''>('')
   const [notes, setNotes] = useState('')
 
+  // Estado con que se abrió el formulario (vacío o el prepago guardado).
+  const [baseline, setBaseline] = useState<PrepaymentForm>(() =>
+    emptyPrepaymentForm('')
+  )
+  const formValue: PrepaymentForm = {
+    clientId,
+    lines: draft,
+    amount,
+    amountTouched,
+    method,
+    notes,
+  }
+  const formDirty = useFormDraft(
+    DRAFT,
+    modalOpen ? (editing?.id ?? 'new') : null,
+    formValue,
+    baseline
+  )
+  function applyForm(f: PrepaymentForm) {
+    setClientId(f.clientId)
+    setDraft(f.lines)
+    setAmount(f.amount)
+    setAmountTouched(f.amountTouched)
+    setMethod(f.method)
+    setNotes(f.notes)
+  }
+
   const priceOf = useMemo(() => {
     const m = new Map<string, number>()
     products?.forEach((p) => m.set(p.id, Number(p.price)))
@@ -141,33 +207,26 @@ export default function PrepaymentsPage() {
     (paidAmount === 0 || Boolean(method)) &&
     coversUsage
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
+    const base = emptyPrepaymentForm(filterClientId)
     setEditing(null)
     setUsedByProduct(new Map())
     setNewClientQuery(null)
-    setClientId(filterClientId)
-    setDraft([{ product_id: '', quantity: 1 }])
-    setAmount(0)
-    setAmountTouched(false)
-    setMethod('')
-    setNotes('')
+    setBaseline(base)
+    applyForm(loadDraft<PrepaymentForm>(DRAFT, 'new') ?? base)
     setModalOpen(true)
   }
 
   function openEdit(p: Prepayment, lines: PrepaymentLine[]) {
+    const base = prepaymentToForm(p)
     setEditing(p)
     setNewClientQuery(null)
     setUsedByProduct(
       new Map(lines.map((l) => [l.product_id, l.delivered + l.scheduled]))
     )
-    setClientId(p.client_id)
-    setDraft(
-      p.items.map((it) => ({ product_id: it.product_id, quantity: it.quantity }))
-    )
-    setAmount(Number(p.total))
-    setAmountTouched(true)
-    setMethod(p.payments[0]?.method ?? '')
-    setNotes(p.notes ?? '')
+    setBaseline(base)
+    applyForm(loadDraft<PrepaymentForm>(DRAFT, p.id) ?? base)
     setModalOpen(true)
   }
 
@@ -197,6 +256,7 @@ export default function PrepaymentsPage() {
       else await createPrepayment(input)
     },
     onSuccess: () => {
+      clearDraft(DRAFT)
       qc.invalidateQueries({ queryKey: ['prepayments'] })
       qc.invalidateQueries({ queryKey: ['prepayment-usage'] })
       setModalOpen(false)
@@ -435,6 +495,17 @@ export default function PrepaymentsPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? 'Editar prepago' : 'Nuevo prepago'}
+        headerAction={
+          formDirty && (
+            <ClearFormButton
+              editing={editing != null}
+              onClear={() => {
+                applyForm(baseline)
+                clearDraft(DRAFT)
+              }}
+            />
+          )
+        }
         wide
       >
         <form

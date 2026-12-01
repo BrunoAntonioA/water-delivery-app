@@ -18,6 +18,8 @@ import type { Product } from '../types/db'
 import { useAuth } from '../lib/auth'
 import { formatMoney } from '../lib/format'
 import { Modal } from '../components/Modal'
+import { ClearFormButton } from '../components/ClearFormButton'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import {
   Button,
   Card,
@@ -65,6 +67,24 @@ const emptyForm: FormState = {
   newSupply: '',
 }
 
+// Borrador del formulario de producto (ver lib/formDraft).
+const DRAFT = 'producto'
+
+/** Datos de un producto existente, en el formato del formulario. */
+function productToForm(p: Product): FormState {
+  return {
+    name: p.name,
+    description: p.description ?? '',
+    price: String(p.price),
+    image_url: p.image_url,
+    supplies: (p.supplies ?? []).map((s) => ({
+      supply_id: s.supply_id,
+      quantity: String(s.quantity),
+    })),
+    newSupply: '',
+  }
+}
+
 export default function ProductsPage() {
   const qc = useQueryClient()
   const { company } = useAuth()
@@ -80,6 +100,14 @@ export default function ProductsPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<Product | null>(null)
   const [form, setForm] = useState<FormState>(emptyForm)
+  // Estado con que se abrió el formulario (vacío o el producto guardado).
+  const [baseline, setBaseline] = useState<FormState>(emptyForm)
+  const formDirty = useFormDraft(
+    DRAFT,
+    modalOpen ? (editing?.id ?? 'new') : null,
+    form,
+    baseline
+  )
   const [uploading, setUploading] = useState(false)
   const [page, setPage] = useState(1)
   const [search, setSearch] = useState('')
@@ -141,6 +169,7 @@ export default function ProductsPage() {
       return editing ? updateProduct(editing.id, input) : createProduct(input)
     },
     onSuccess: () => {
+      clearDraft(DRAFT)
       invalidate()
       setModalOpen(false)
     },
@@ -165,25 +194,19 @@ export default function ProductsPage() {
     onSuccess: invalidate,
   })
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
     setEditing(null)
-    setForm(emptyForm)
+    setBaseline(emptyForm)
+    setForm(loadDraft<FormState>(DRAFT, 'new') ?? emptyForm)
     setModalOpen(true)
   }
 
   function openEdit(p: Product) {
+    const base = productToForm(p)
     setEditing(p)
-    setForm({
-      name: p.name,
-      description: p.description ?? '',
-      price: String(p.price),
-      image_url: p.image_url,
-      supplies: (p.supplies ?? []).map((s) => ({
-        supply_id: s.supply_id,
-        quantity: String(s.quantity),
-      })),
-      newSupply: '',
-    })
+    setBaseline(base)
+    setForm(loadDraft<FormState>(DRAFT, p.id) ?? base)
     setModalOpen(true)
   }
 
@@ -355,6 +378,17 @@ export default function ProductsPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? 'Editar producto' : 'Nuevo producto'}
+        headerAction={
+          formDirty && (
+            <ClearFormButton
+              editing={editing != null}
+              onClear={() => {
+                setForm(baseline)
+                clearDraft(DRAFT)
+              }}
+            />
+          )
+        }
       >
         <form
           onSubmit={(e) => {

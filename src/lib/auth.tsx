@@ -10,6 +10,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query'
 import { supabase } from './supabase'
 import { clearPersistedCache } from './queryPersist'
+import { clearAllDrafts } from './formDraft'
 import { getCompanySubscription } from '../api/billing'
 import type { Company, Profile } from '../types/auth'
 import type { Subscription } from '../types/billing'
@@ -134,6 +135,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (userChanged) {
         qc.clear()
         void clearPersistedCache() // no dejar datos de la cuenta anterior en el dispositivo
+        clearAllDrafts() // ni borradores de formularios de la cuenta anterior
         loadedUserId.current = newUserId
       }
       // Supabase emite SIGNED_IN cada vez que la pestaña vuelve a estar visible
@@ -171,6 +173,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // dejar información del usuario que sale.
     qc.clear()
     await clearPersistedCache()
+    clearAllDrafts()
     loadedUserId.current = undefined
     setProfile(null)
     setCompany(null)

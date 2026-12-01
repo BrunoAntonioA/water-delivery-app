@@ -20,6 +20,7 @@ import type { CostWithCategory } from '../types/db'
 import { useAuth } from '../lib/auth'
 import { formatMoney } from '../lib/format'
 import { Modal } from '../components/Modal'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import {
   Button,
   Card,
@@ -67,6 +68,20 @@ const emptyForm = (): FormState => ({
   amount: '',
 })
 
+// Borrador del formulario de costo (ver lib/formDraft).
+const DRAFT = 'costo'
+
+/** Datos de un costo existente, en el formato del formulario. */
+function costToForm(c: CostWithCategory): FormState {
+  return {
+    name: c.name,
+    description: c.description ?? '',
+    issue_date: c.issue_date,
+    category_id: c.category_id ?? '',
+    amount: String(c.amount),
+  }
+}
+
 export default function CostsPage() {
   const qc = useQueryClient()
   const { profile } = useAuth()
@@ -93,6 +108,9 @@ export default function CostsPage() {
   const [catModalOpen, setCatModalOpen] = useState(false)
   const [editing, setEditing] = useState<CostWithCategory | null>(null)
   const [form, setForm] = useState<FormState>(emptyForm())
+  // Estado con que se abrió el formulario (vacío o el costo guardado).
+  const [baseline, setBaseline] = useState<FormState>(emptyForm())
+  useFormDraft(DRAFT, modalOpen ? (editing?.id ?? 'new') : null, form, baseline)
   const [newCat, setNewCat] = useState('')
   // Creación de categoría dentro del formulario de costo.
   const [showInlineCat, setShowInlineCat] = useState(false)
@@ -131,6 +149,7 @@ export default function CostsPage() {
       return editing ? updateCost(editing.id, input) : createCost(input)
     },
     onSuccess: () => {
+      clearDraft(DRAFT)
       invalidateCosts()
       setModalOpen(false)
     },
@@ -168,23 +187,22 @@ export default function CostsPage() {
     },
   })
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
+    const base = emptyForm()
     setEditing(null)
-    setForm(emptyForm())
+    setBaseline(base)
+    setForm(loadDraft<FormState>(DRAFT, 'new') ?? base)
     setShowInlineCat(false)
     setInlineCatName('')
     setModalOpen(true)
   }
 
   function openEdit(c: CostWithCategory) {
+    const base = costToForm(c)
     setEditing(c)
-    setForm({
-      name: c.name,
-      description: c.description ?? '',
-      issue_date: c.issue_date,
-      category_id: c.category_id ?? '',
-      amount: String(c.amount),
-    })
+    setBaseline(base)
+    setForm(loadDraft<FormState>(DRAFT, c.id) ?? base)
     setShowInlineCat(false)
     setInlineCatName('')
     setModalOpen(true)

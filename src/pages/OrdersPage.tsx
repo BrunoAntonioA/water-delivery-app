@@ -63,6 +63,8 @@ import { NoteButton, NoteInline } from '../components/NoteButton'
 import { ClientCombobox } from '../components/ClientCombobox'
 import { QuickClientForm } from '../components/QuickClientForm'
 import { Modal } from '../components/Modal'
+import { ClearFormButton } from '../components/ClearFormButton'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import { OrderActions } from '../components/OrderActions'
 import { PaidBadge, PAYMENT_LABELS, StatusBadge } from '../components/StatusBadge'
 import { DateRangeFilter } from '../components/DateRangeFilter'
@@ -87,6 +89,47 @@ interface DraftItem {
   quantity: number
   // Línea que sale de un prepago: vale $0 y descuenta del saldo del cliente.
   prepayment_id?: string
+}
+
+// Borrador del formulario de pedido (ver lib/formDraft): lo editable del
+// formulario, con las claves siempre en este orden.
+const DRAFT = 'pedido'
+
+interface OrderForm {
+  clientId: string
+  addressId: string
+  notes: string
+  items: DraftItem[]
+  formPaid: boolean
+  formMethod: PaymentMethod | ''
+}
+
+const emptyOrderForm = (): OrderForm => ({
+  clientId: '',
+  addressId: '',
+  notes: '',
+  items: [{ product_id: '', quantity: 1 }],
+  formPaid: false,
+  formMethod: '',
+})
+
+/** Datos de un pedido existente, en el formato del formulario. */
+function orderToForm(o: OrderDetail): OrderForm {
+  return {
+    clientId: o.client_id ?? '',
+    addressId: o.address_id ?? '',
+    notes: o.notes ?? '',
+    items: o.items.length
+      ? o.items.map((it) => ({
+          product_id: it.product_id,
+          quantity: it.quantity,
+          ...(it.prepayment_id ? { prepayment_id: it.prepayment_id } : {}),
+        }))
+      : [{ product_id: '', quantity: 1 }],
+    // Un pedido 100% prepagado queda "pagado" solo: no es un pago a registrar.
+    formPaid: o.paid && !isFullyPrepaid(o),
+    formMethod: o.payment_method ?? '',
+  }
 }
 
 // Clave de un saldo: prepago + producto.
@@ -158,6 +201,31 @@ export default function OrdersPage() {
   // Pago al crear/editar el pedido.
   const [formPaid, setFormPaid] = useState(false)
   const [formMethod, setFormMethod] = useState<PaymentMethod | ''>('')
+
+  // Estado con que se abrió el formulario (vacío o el pedido guardado).
+  const [baseline, setBaseline] = useState<OrderForm>(emptyOrderForm)
+  const formValue: OrderForm = {
+    clientId,
+    addressId,
+    notes,
+    items,
+    formPaid,
+    formMethod,
+  }
+  const formDirty = useFormDraft(
+    DRAFT,
+    modalOpen ? (editingId ?? 'new') : null,
+    formValue,
+    baseline
+  )
+  function applyForm(f: OrderForm) {
+    setClientId(f.clientId)
+    setAddressId(f.addressId)
+    setNotes(f.notes)
+    setItems(f.items)
+    setFormPaid(f.formPaid)
+    setFormMethod(f.formMethod)
+  }
 
   // Registro rápido de cliente dentro del formulario de pedido.
   // Lo escrito en el buscador al elegir "Registrar cliente nuevo"; null = cerrado.
@@ -391,6 +459,7 @@ export default function OrdersPage() {
       return await createOrder(input)
     },
     onSuccess: (newId) => {
+      clearDraft(DRAFT)
       // Inserción OPTIMISTA al crear: si el pedido nuevo pertenece sin ambigüedad
       // al inicio de la vista actual (página 1, sin filtros), lo insertamos en la
       // caché al instante y NO refetcheamos la lista (misma o menos egress). El
@@ -518,32 +587,28 @@ export default function OrdersPage() {
   })
 
   function openNew() {
+    startNew(true)
+  }
+
+  /**
+   * Abre el formulario de pedido nuevo. Con `restore` se recupera el borrador si
+   * se cerró sin guardar (lib/formDraft).
+   */
+  function startNew(restore: boolean) {
+    const base = emptyOrderForm()
     setEditingId(null)
-    setClientId('')
-    setAddressId('')
-    setNotes('')
-    setItems([{ product_id: '', quantity: 1 }])
+    setBaseline(base)
+    applyForm((restore && loadDraft<OrderForm>(DRAFT, 'new')) || base)
     setOriginalPrepaid(new Map())
-    setFormPaid(false)
-    setFormMethod('')
     setNewClientQuery(null)
     setModalOpen(true)
   }
 
   function openEdit(o: OrderDetail) {
+    const base = orderToForm(o)
     setEditingId(o.id)
-    setClientId(o.client_id ?? '')
-    setAddressId(o.address_id ?? '')
-    setNotes(o.notes ?? '')
-    setItems(
-      o.items.length
-        ? o.items.map((it) => ({
-            product_id: it.product_id,
-            quantity: it.quantity,
-            ...(it.prepayment_id ? { prepayment_id: it.prepayment_id } : {}),
-          }))
-        : [{ product_id: '', quantity: 1 }]
-    )
+    setBaseline(base)
+    applyForm(loadDraft<OrderForm>(DRAFT, o.id) ?? base)
     const reserved = new Map<string, number>()
     for (const it of o.items) {
       if (!it.prepayment_id) continue
@@ -551,9 +616,6 @@ export default function OrdersPage() {
       reserved.set(k, (reserved.get(k) ?? 0) + it.quantity)
     }
     setOriginalPrepaid(reserved)
-    // Un pedido 100% prepagado queda "pagado" solo: no es un pago a registrar.
-    setFormPaid(o.paid && !isFullyPrepaid(o))
-    setFormMethod(o.payment_method ?? '')
     setNewClientQuery(null)
     setModalOpen(true)
   }
@@ -598,7 +660,8 @@ export default function OrdersPage() {
     const cid = (location.state as { prepaidOrderClientId?: string } | null)
       ?.prepaidOrderClientId
     if (!cid) return
-    openNew()
+    // Viene con un cliente elegido: formulario limpio (sin mezclar un borrador).
+    startNew(false)
     setClientId(cid)
     setReturnToPrepayments(true)
     prefillAddress.current = true
@@ -1085,6 +1148,18 @@ export default function OrdersPage() {
         open={modalOpen}
         onClose={closeForm}
         title={editingId ? 'Editar pedido' : 'Nuevo pedido'}
+        headerAction={
+          formDirty && (
+            <ClearFormButton
+              editing={editingId != null}
+              onClear={() => {
+                applyForm(baseline)
+                setNewClientQuery(null)
+                clearDraft(DRAFT)
+              }}
+            />
+          )
+        }
         wide
       >
         <form

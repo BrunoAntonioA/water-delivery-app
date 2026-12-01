@@ -54,6 +54,8 @@ import { OrderItemsList } from '../components/OrderItems'
 import { NoteButton, NoteInline } from '../components/NoteButton'
 import { invalidateOrdersAndRoutes } from '../lib/queryInvalidation'
 import { Modal } from '../components/Modal'
+import { ClearFormButton } from '../components/ClearFormButton'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import { OrderActions } from '../components/OrderActions'
 import { PaidBadge, PAYMENT_LABELS, StatusBadge } from '../components/StatusBadge'
 import {
@@ -79,6 +81,30 @@ const StopExtrasContext = createContext<{
 }>({ supplyName: new Map(), onPickupDone: () => {}, readOnly: false })
 
 /** Texto de los insumos de un retiro: "3× Bidón 20L, 2× ...". */
+// Borradores de "Venta rápida" y "Agregar retiro", uno por ruta (ver
+// lib/formDraft). Las claves van siempre en este orden.
+interface QuickSaleForm {
+  name: string
+  items: { product_id: string; quantity: number }[]
+}
+const EMPTY_QUICK_SALE: QuickSaleForm = {
+  name: '',
+  items: [{ product_id: '', quantity: 1 }],
+}
+
+interface PickupForm {
+  clientId: string
+  name: string
+  address: string
+  items: { supply_id: string; quantity: number }[]
+}
+const EMPTY_PICKUP: PickupForm = {
+  clientId: '',
+  name: '',
+  address: '',
+  items: [{ supply_id: '', quantity: 1 }],
+}
+
 function pickupItemsText(
   pickup: { items: { supply_id: string; quantity: number }[] },
   supplyName: Map<string, string>
@@ -199,11 +225,26 @@ export default function RouteDetailPage() {
   const pickupValid =
     pickupItems.filter((it) => it.supply_id && it.quantity > 0).length > 0
 
+  const pickupDraftKey = `retiro:${id}`
+  useFormDraft(
+    pickupDraftKey,
+    pickupOpen ? 'new' : null,
+    {
+      clientId: pickupClientId,
+      name: pickupName,
+      address: pickupAddress,
+      items: pickupItems,
+    } satisfies PickupForm,
+    EMPTY_PICKUP
+  )
+
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openPickup() {
-    setPickupClientId('')
-    setPickupName('')
-    setPickupAddress('')
-    setPickupItems([{ supply_id: '', quantity: 1 }])
+    const f = loadDraft<PickupForm>(pickupDraftKey, 'new') ?? EMPTY_PICKUP
+    setPickupClientId(f.clientId)
+    setPickupName(f.name)
+    setPickupAddress(f.address)
+    setPickupItems(f.items)
     setPickupOpen(true)
   }
 
@@ -261,6 +302,17 @@ export default function RouteDetailPage() {
   const quickValid =
     quickItems.filter((it) => it.product_id && it.quantity > 0).length > 0
   const canQuickSave = Boolean(quickName.trim() && quickValid)
+  const quickDraftKey = `venta-rapida:${id}`
+  const quickDirty = useFormDraft(
+    quickDraftKey,
+    quickOpen ? 'new' : null,
+    { name: quickName, items: quickItems } satisfies QuickSaleForm,
+    EMPTY_QUICK_SALE
+  )
+  function applyQuickSale(f: QuickSaleForm) {
+    setQuickName(f.name)
+    setQuickItems(f.items)
+  }
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -303,6 +355,7 @@ export default function RouteDetailPage() {
         pickupClientId || null
       ),
     onSuccess: () => {
+      clearDraft(pickupDraftKey)
       invalidateRoute()
       setPickupOpen(false)
     },
@@ -335,6 +388,7 @@ export default function RouteDetailPage() {
         quickItems.filter((it) => it.product_id && it.quantity > 0)
       ),
     onSuccess: async (newOrderId) => {
+      clearDraft(quickDraftKey)
       setQuickOpen(false)
       // La venta rápida se agrega al final. Traemos las paradas, reubicamos la
       // nueva al inicio de "Por entregar" y PERSISTIMOS ese orden antes de
@@ -352,9 +406,11 @@ export default function RouteDetailPage() {
     },
   })
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openQuick() {
-    setQuickName('')
-    setQuickItems([{ product_id: '', quantity: 1 }])
+    applyQuickSale(
+      loadDraft<QuickSaleForm>(quickDraftKey, 'new') ?? EMPTY_QUICK_SALE
+    )
     setQuickOpen(true)
   }
 
@@ -742,6 +798,16 @@ export default function RouteDetailPage() {
         onClose={() => setQuickOpen(false)}
         title="Venta rápida"
         wide
+        headerAction={
+          quickDirty && (
+            <ClearFormButton
+              onClear={() => {
+                applyQuickSale(EMPTY_QUICK_SALE)
+                clearDraft(quickDraftKey)
+              }}
+            />
+          )
+        }
       >
         <form
           onSubmit={(e) => {

@@ -17,6 +17,8 @@ import {
   renderTemplate,
 } from '../lib/whatsapp'
 import { Modal } from '../components/Modal'
+import { ClearFormButton } from '../components/ClearFormButton'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import { TemplatePicker } from '../components/TemplatePicker'
 import {
   Button,
@@ -47,6 +49,30 @@ const emptyForm: ClientInput = {
   addresses: [{ ...emptyAddress }],
 }
 
+// Borrador del formulario de cliente (ver lib/formDraft).
+const DRAFT = 'cliente'
+
+/** Datos de un cliente existente, en el formato del formulario. */
+function clientToForm(c: ClientWithAddresses): ClientInput {
+  return {
+    name: c.name,
+    surname: c.surname,
+    national_id: c.national_id ?? '',
+    phone: c.phone,
+    payment_period: c.payment_period,
+    addresses:
+      c.addresses.length > 0
+        ? c.addresses.map((a) => ({
+            id: a.id,
+            label: a.label ?? '',
+            address: a.address,
+            comuna: a.comuna ?? '',
+            observation: a.observation ?? '',
+          }))
+        : [{ ...emptyAddress }],
+  }
+}
+
 export default function ClientsPage() {
   const qc = useQueryClient()
   const { company } = useAuth()
@@ -58,6 +84,14 @@ export default function ClientsPage() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState<ClientWithAddresses | null>(null)
   const [form, setForm] = useState<ClientInput>(emptyForm)
+  // Estado con que se abrió el formulario (vacío o el cliente guardado).
+  const [baseline, setBaseline] = useState<ClientInput>(emptyForm)
+  const formDirty = useFormDraft(
+    DRAFT,
+    modalOpen ? (editing?.id ?? 'new') : null,
+    form,
+    baseline
+  )
 
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
@@ -102,6 +136,7 @@ export default function ClientsPage() {
       else await createClient(form)
     },
     onSuccess: () => {
+      clearDraft(DRAFT)
       invalidate()
       setModalOpen(false)
     },
@@ -120,31 +155,19 @@ export default function ClientsPage() {
     },
   })
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
     setEditing(null)
-    setForm(emptyForm)
+    setBaseline(emptyForm)
+    setForm(loadDraft<ClientInput>(DRAFT, 'new') ?? emptyForm)
     setModalOpen(true)
   }
 
   function openEdit(c: ClientWithAddresses) {
+    const base = clientToForm(c)
     setEditing(c)
-    setForm({
-      name: c.name,
-      surname: c.surname,
-      national_id: c.national_id ?? '',
-      phone: c.phone,
-      payment_period: c.payment_period,
-      addresses:
-        c.addresses.length > 0
-          ? c.addresses.map((a) => ({
-              id: a.id,
-              label: a.label ?? '',
-              address: a.address,
-              comuna: a.comuna ?? '',
-              observation: a.observation ?? '',
-            }))
-          : [{ ...emptyAddress }],
-    })
+    setBaseline(base)
+    setForm(loadDraft<ClientInput>(DRAFT, c.id) ?? base)
     setModalOpen(true)
   }
 
@@ -316,6 +339,17 @@ export default function ClientsPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? 'Editar cliente' : 'Nuevo cliente'}
+        headerAction={
+          formDirty && (
+            <ClearFormButton
+              editing={editing != null}
+              onClear={() => {
+                setForm(baseline)
+                clearDraft(DRAFT)
+              }}
+            />
+          )
+        }
       >
         <form
           onSubmit={(e) => {

@@ -23,6 +23,8 @@ import { useAuth } from '../lib/auth'
 import { formatMoney } from '../lib/format'
 import { addReportTable, makeReportDoc, saveReport } from '../lib/reportPdf'
 import { Modal } from '../components/Modal'
+import { ClearFormButton } from '../components/ClearFormButton'
+import { clearDraft, loadDraft, useFormDraft } from '../lib/formDraft'
 import {
   Button,
   Card,
@@ -77,6 +79,26 @@ const emptyForm = (): FormState => ({
   items: [emptyItem()],
 })
 
+// Borrador del formulario de suministro (ver lib/formDraft).
+const DRAFT = 'suministro'
+
+/** Datos de una compra existente, en el formato del formulario. */
+function purchaseToForm(p: SupplyPurchaseDetail): FormState {
+  return {
+    provider_id: p.provider_id ?? '',
+    purchase_date: p.purchase_date,
+    notes: p.notes ?? '',
+    items:
+      p.items.length > 0
+        ? p.items.map((it) => ({
+            supply_id: it.supply_id ?? '',
+            quantity: String(it.quantity),
+            unit_price: String(it.unit_price),
+          }))
+        : [emptyItem()],
+  }
+}
+
 function lineTotal(it: ItemRow): number {
   return (Number(it.quantity) || 0) * (Number(it.unit_price) || 0)
 }
@@ -111,6 +133,14 @@ export default function AbastecimientoPage() {
   const [provModalOpen, setProvModalOpen] = useState(false)
   const [editing, setEditing] = useState<SupplyPurchaseDetail | null>(null)
   const [form, setForm] = useState<FormState>(emptyForm())
+  // Estado con que se abrió el formulario (vacío o la compra guardada).
+  const [baseline, setBaseline] = useState<FormState>(emptyForm())
+  const formDirty = useFormDraft(
+    DRAFT,
+    modalOpen ? (editing?.id ?? 'new') : null,
+    form,
+    baseline
+  )
   const [page, setPage] = useState(1)
 
   // Filtros.
@@ -150,6 +180,7 @@ export default function AbastecimientoPage() {
         : createSupplyPurchase(input)
     },
     onSuccess: () => {
+      clearDraft(DRAFT)
       invalidatePurchases()
       setModalOpen(false)
     },
@@ -201,28 +232,21 @@ export default function AbastecimientoPage() {
     },
   })
 
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
   function openNew() {
+    const base = emptyForm()
     setEditing(null)
-    setForm(emptyForm())
+    setBaseline(base)
+    setForm(loadDraft<FormState>(DRAFT, 'new') ?? base)
     setAddingProvider(false)
     setModalOpen(true)
   }
 
   function openEdit(p: SupplyPurchaseDetail) {
+    const base = purchaseToForm(p)
     setEditing(p)
-    setForm({
-      provider_id: p.provider_id ?? '',
-      purchase_date: p.purchase_date,
-      notes: p.notes ?? '',
-      items:
-        p.items.length > 0
-          ? p.items.map((it) => ({
-              supply_id: it.supply_id ?? '',
-              quantity: String(it.quantity),
-              unit_price: String(it.unit_price),
-            }))
-          : [emptyItem()],
-    })
+    setBaseline(base)
+    setForm(loadDraft<FormState>(DRAFT, p.id) ?? base)
     setAddingProvider(false)
     setModalOpen(true)
   }
@@ -543,6 +567,17 @@ export default function AbastecimientoPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editing ? 'Editar suministro' : 'Nuevo suministro'}
+        headerAction={
+          formDirty && (
+            <ClearFormButton
+              editing={editing != null}
+              onClear={() => {
+                setForm(baseline)
+                clearDraft(DRAFT)
+              }}
+            />
+          )
+        }
         wide
       >
         <form

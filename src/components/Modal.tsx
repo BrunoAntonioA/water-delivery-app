@@ -11,12 +11,15 @@ export function Modal({
   title,
   children,
   wide = false,
+  headerAction,
 }: {
   open: boolean
   onClose: () => void
   title: string
   children: ReactNode
   wide?: boolean
+  /** Acción junto al título (p. ej. el botón "Vaciar formulario"). */
+  headerAction?: ReactNode
 }) {
   useEffect(() => {
     if (!open) return
@@ -59,9 +62,10 @@ export function Modal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-100 px-5 py-3">
-          <h2 className="min-w-0 truncate text-lg font-semibold text-slate-900">
+          <h2 className="min-w-0 flex-1 truncate text-lg font-semibold text-slate-900">
             {title}
           </h2>
+          {headerAction}
           <button
             onClick={onClose}
             className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
