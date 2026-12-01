@@ -57,7 +57,13 @@ export function CompanyUsers({ companyId }: { companyId: string }) {
   const [editUser, setEditUser] = useState<Profile | null>(null)
   const [editForm, setEditForm] = useState({ full_name: '', password: '' })
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: key })
+  // Además de la lista de usuarios, se refresca la de repartidores (selector de
+  // repartidor en Rutas, Pedidos y reportes): crear, renombrar, cambiar el rol o
+  // desactivar a alguien cambia quién aparece ahí.
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: key })
+    qc.invalidateQueries({ queryKey: ['drivers'] })
+  }
 
   const createMutation = useMutation({
     mutationFn: () =>
