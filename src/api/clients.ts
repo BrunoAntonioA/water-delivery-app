@@ -1,5 +1,5 @@
 import { supabase } from '../lib/supabase'
-import type { ClientWithAddresses, PaymentPeriod } from '../types/db'
+import type { Address, ClientWithAddresses, PaymentPeriod } from '../types/db'
 
 export interface AddressInput {
   id?: string // presente si es una dirección existente
@@ -81,6 +81,29 @@ export async function updateClient(
     p_addresses: input.addresses,
   })
   if (error) throw error
+}
+
+/**
+ * Agrega UNA dirección a un cliente existente (sin tocar las demás), por
+ * ejemplo al registrar un retiro en una dirección nueva. La empresa la completa
+ * la BD (company_id por defecto) y los permisos los valida el RLS.
+ */
+export async function addClientAddress(
+  clientId: string,
+  input: { address: string; comuna: string; label?: string }
+): Promise<Address> {
+  const { data, error } = await supabase
+    .from('addresses')
+    .insert({
+      client_id: clientId,
+      label: input.label?.trim() || null,
+      address: input.address.trim(),
+      comuna: input.comuna.trim() || null,
+    })
+    .select('*')
+    .single()
+  if (error) throw error
+  return data as Address
 }
 
 export async function deleteClient(id: string): Promise<void> {

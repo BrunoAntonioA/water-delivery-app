@@ -462,10 +462,46 @@ export async function addRoutePickup(
   return data as string
 }
 
+/** Edita los datos de un retiro (nombre, dirección, insumos y cliente). */
+export async function updateRoutePickup(
+  id: string,
+  input: {
+    customerName: string
+    address: string
+    items: PickupItemInput[]
+    clientId: string | null
+  }
+): Promise<void> {
+  const { data, error } = await supabase
+    .from('route_pickups')
+    .update({
+      customer_name: input.customerName.trim() || null,
+      address: input.address.trim() || null,
+      items: input.items,
+      client_id: input.clientId,
+    })
+    .eq('id', id)
+    .select('id')
+  if (error) throw error
+  // Igual que al borrar: si el RLS lo impide no hay error, pero no cambia nada.
+  if (!data?.length) {
+    throw new Error('No se pudo editar el retiro (ya no existe o no tienes permiso).')
+  }
+}
+
 /** Elimina un retiro DEFINITIVAMENTE (y su parada, por el on delete cascade). */
 export async function deleteRoutePickup(id: string): Promise<void> {
-  const { error } = await supabase.from('route_pickups').delete().eq('id', id)
+  // .select() devuelve lo borrado: si el RLS lo impide, el delete no da error
+  // pero no borra nada, y así se detecta en vez de fallar en silencio.
+  const { data, error } = await supabase
+    .from('route_pickups')
+    .delete()
+    .eq('id', id)
+    .select('id')
   if (error) throw error
+  if (!data?.length) {
+    throw new Error('No se pudo eliminar el retiro (ya no existe o no tienes permiso).')
+  }
 }
 
 /**

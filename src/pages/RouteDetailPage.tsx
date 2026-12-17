@@ -23,6 +23,8 @@ import {
   addPickupToRoute,
   addQuickSale,
   addRoutePickup,
+  deleteRoutePickup,
+  updateRoutePickup,
   getRoute,
   listAssignableOrders,
   listPendingPickups,
@@ -34,9 +36,14 @@ import {
 } from '../api/routes'
 import { listProducts } from '../api/products'
 import { listSupplies } from '../api/supplies'
-import { listClients } from '../api/clients'
+import { addClientAddress, listClients } from '../api/clients'
 import { ClientCombobox } from '../components/ClientCombobox'
-import type { OrderDetail, RouteDetail, RouteStopWithOrder } from '../types/db'
+import type {
+  ClientWithAddresses,
+  OrderDetail,
+  RouteDetail,
+  RouteStopWithOrder,
+} from '../types/db'
 import { useAuth } from '../lib/auth'
 import { useIsMobile } from '../lib/useIsMobile'
 import {
@@ -92,17 +99,40 @@ const EMPTY_QUICK_SALE: QuickSaleForm = {
   items: [{ product_id: '', quantity: 1 }],
 }
 
+/** Valor del selector de dirección del retiro para "agregar una dirección nueva". */
+const NEW_ADDRESS = '__new__'
+/**
+ * Al EDITAR un retiro cuya dirección guardada no es ninguna de las del cliente
+ * (se escribió a mano o la dirección cambió): se conserva tal cual (`address`).
+ */
+const KEEP_ADDRESS = '__keep__'
+
 interface PickupForm {
   clientId: string
   name: string
+  /** Texto de la dirección cuando NO hay cliente elegido (campo libre). */
   address: string
+  /**
+   * Con cliente: id de una de sus direcciones, NEW_ADDRESS, KEEP_ADDRESS (la
+   * dirección actual del retiro, en `address`) o '' (sin dirección).
+   */
+  addressId?: string
+  newAddress?: string
+  newComuna?: string
   items: { supply_id: string; quantity: number }[]
 }
 const EMPTY_PICKUP: PickupForm = {
   clientId: '',
   name: '',
   address: '',
+  addressId: '',
+  newAddress: '',
+  newComuna: '',
   items: [{ supply_id: '', quantity: 1 }],
+}
+
+function addressText(a: { address: string; comuna: string | null }): string {
+  return [a.address, a.comuna].filter(Boolean).join(', ')
 }
 
 function pickupItemsText(
@@ -216,48 +246,116 @@ export default function RouteDetailPage() {
 
   // Retiro rápido (parada de la ruta: cliente opcional + nombre + dirección + insumos).
   const [pickupOpen, setPickupOpen] = useState(false)
+  // Retiro pendiente en edición (null = agregando uno nuevo a esta ruta) y sus
+  // datos originales (para detectar cambios y guardar el borrador).
+  const [pickupEditId, setPickupEditId] = useState<string | null>(null)
+  const [pickupBaseline, setPickupBaseline] = useState<PickupForm>(EMPTY_PICKUP)
   const [pickupClientId, setPickupClientId] = useState('')
   const [pickupName, setPickupName] = useState('')
   const [pickupAddress, setPickupAddress] = useState('')
+  const [pickupAddressId, setPickupAddressId] = useState('')
+  const [pickupNewAddress, setPickupNewAddress] = useState('')
+  const [pickupNewComuna, setPickupNewComuna] = useState('')
   const [pickupItems, setPickupItems] = useState<
     { supply_id: string; quantity: number }[]
   >([{ supply_id: '', quantity: 1 }])
-  const pickupValid =
+  const pickupClient = pickupClientId
+    ? clients?.find((cl) => cl.id === pickupClientId)
+    : undefined
+  const pickupClientAddresses = pickupClient?.addresses ?? []
+  const pickupItemsValid =
     pickupItems.filter((it) => it.supply_id && it.quantity > 0).length > 0
+  // "Nueva dirección" exige escribirla (si no, no hay nada que guardar al cliente).
+  const pickupValid =
+    pickupItemsValid &&
+    !(pickupClient && pickupAddressId === NEW_ADDRESS && !pickupNewAddress.trim())
 
-  const pickupDraftKey = `retiro:${id}`
+  // Un borrador para "agregar" (por ruta) y otro para "editar" (por retiro).
+  const pickupDraftKey = pickupEditId ? 'retiro-editar' : `retiro:${id}`
   useFormDraft(
     pickupDraftKey,
-    pickupOpen ? 'new' : null,
+    pickupOpen ? (pickupEditId ?? 'new') : null,
     {
       clientId: pickupClientId,
       name: pickupName,
       address: pickupAddress,
+      addressId: pickupAddressId,
+      newAddress: pickupNewAddress,
+      newComuna: pickupNewComuna,
       items: pickupItems,
     } satisfies PickupForm,
-    EMPTY_PICKUP
+    pickupBaseline
   )
 
-  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
-  function openPickup() {
-    const f = loadDraft<PickupForm>(pickupDraftKey, 'new') ?? EMPTY_PICKUP
+  function fillPickupForm(f: PickupForm) {
     setPickupClientId(f.clientId)
     setPickupName(f.name)
     setPickupAddress(f.address)
+    setPickupAddressId(f.addressId ?? '')
+    setPickupNewAddress(f.newAddress ?? '')
+    setPickupNewComuna(f.newComuna ?? '')
     setPickupItems(f.items)
+  }
+
+  // Al abrir se restaura el borrador si se cerró sin guardar (lib/formDraft).
+  function openPickup() {
+    addPickupMutation.reset()
+    setPickupEditId(null)
+    setPickupBaseline(EMPTY_PICKUP)
+    fillPickupForm(loadDraft<PickupForm>(`retiro:${id}`, 'new') ?? EMPTY_PICKUP)
     setPickupOpen(true)
   }
 
-  // Al elegir un cliente, prellenamos nombre y dirección (editables).
+  // Editar un retiro pendiente: el formulario reemplaza a la lista de
+  // pendientes y, al guardar o cancelar, se vuelve a ella.
+  function openEditPickup(p: PendingPickup) {
+    const clientId = p.client?.id ?? ''
+    const clientAddresses =
+      clients?.find((cl) => cl.id === clientId)?.addresses ?? []
+    const address = p.address ?? ''
+    const match = clientAddresses.find((a) => addressText(a) === address.trim())
+    const original: PickupForm = {
+      clientId,
+      name: p.customer_name ?? '',
+      address,
+      addressId: !clientId
+        ? ''
+        : match
+          ? match.id
+          : address.trim()
+            ? KEEP_ADDRESS
+            : '',
+      newAddress: '',
+      newComuna: '',
+      items: p.items?.length
+        ? p.items.map((it) => ({ supply_id: it.supply_id, quantity: it.quantity }))
+        : [{ supply_id: '', quantity: 1 }],
+    }
+    addPickupMutation.reset()
+    setPickupEditId(p.id)
+    setPickupBaseline(original)
+    fillPickupForm(loadDraft<PickupForm>('retiro-editar', p.id) ?? original)
+    setPendingPickupsOpen(false)
+    setPickupOpen(true)
+  }
+
+  function closePickup() {
+    setPickupOpen(false)
+    if (pickupEditId) setPendingPickupsOpen(true)
+  }
+
+  // Al elegir un cliente, prellenamos el nombre y preseleccionamos su primera
+  // dirección (o "Nueva dirección" si no tiene ninguna).
   function choosePickupClient(clientId: string) {
     setPickupClientId(clientId)
+    setPickupNewAddress('')
+    setPickupNewComuna('')
     const c = clients?.find((cl) => cl.id === clientId)
     if (c) {
       setPickupName(`${c.name} ${c.surname}`.trim())
-      const a = c.addresses?.[0]
-      if (a) {
-        setPickupAddress([a.address, a.comuna].filter(Boolean).join(', '))
-      }
+      setPickupAddressId(c.addresses?.[0]?.id ?? NEW_ADDRESS)
+    } else {
+      setPickupAddressId('')
     }
   }
 
@@ -341,23 +439,66 @@ export default function RouteDetailPage() {
   })
 
   const addPickupMutation = useMutation({
-    mutationFn: () =>
-      addRoutePickup(
+    mutationFn: async () => {
+      let address = pickupAddress.trim()
+      if (pickupClient) {
+        if (pickupAddressId === NEW_ADDRESS) {
+          // La dirección nueva queda guardada en la ficha del cliente.
+          const created = await addClientAddress(pickupClient.id, {
+            address: pickupNewAddress,
+            comuna: pickupNewComuna,
+          })
+          // Se agrega al caché y se deja seleccionada: si el retiro falla y se
+          // reintenta, no se vuelve a crear la misma dirección.
+          qc.setQueryData<ClientWithAddresses[]>(['clients'], (old) =>
+            old?.map((cl) =>
+              cl.id === pickupClient.id
+                ? { ...cl, addresses: [...(cl.addresses ?? []), created] }
+                : cl
+            )
+          )
+          qc.invalidateQueries({ queryKey: ['clients'] })
+          setPickupAddressId(created.id)
+          setPickupNewAddress('')
+          setPickupNewComuna('')
+          address = addressText(created)
+        } else if (pickupAddressId !== KEEP_ADDRESS) {
+          const a = pickupClientAddresses.find((x) => x.id === pickupAddressId)
+          address = a ? addressText(a) : ''
+        }
+      }
+      const items = pickupItems
+        .filter((it) => it.supply_id && it.quantity > 0)
+        .map((it) => ({
+          supply_id: it.supply_id,
+          quantity: Math.max(1, Math.trunc(it.quantity) || 1),
+        }))
+      if (pickupEditId) {
+        await updateRoutePickup(pickupEditId, {
+          customerName: pickupName,
+          address,
+          items,
+          clientId: pickupClientId || null,
+        })
+        return
+      }
+      await addRoutePickup(
         id,
         pickupName.trim(),
-        pickupAddress.trim(),
-        pickupItems
-          .filter((it) => it.supply_id && it.quantity > 0)
-          .map((it) => ({
-            supply_id: it.supply_id,
-            quantity: Math.max(1, Math.trunc(it.quantity) || 1),
-          })),
+        address,
+        items,
         pickupClientId || null
-      ),
+      )
+    },
     onSuccess: () => {
       clearDraft(pickupDraftKey)
-      invalidateRoute()
-      setPickupOpen(false)
+      if (pickupEditId) {
+        qc.invalidateQueries({ queryKey: ['pending-pickups'] })
+        closePickup() // vuelve a la lista de retiros pendientes
+      } else {
+        invalidateRoute()
+        setPickupOpen(false)
+      }
     },
   })
 
@@ -366,6 +507,12 @@ export default function RouteDetailPage() {
   const removePickupMutation = useMutation({
     mutationFn: (pickupId: string) => unassignRoutePickup(pickupId),
     onSuccess: invalidateRoute,
+  })
+
+  // Eliminar DEFINITIVAMENTE un retiro pendiente (desde "Retiros pendientes").
+  const deletePickupMutation = useMutation({
+    mutationFn: (pickupId: string) => deleteRoutePickup(pickupId),
+    onSettled: () => qc.invalidateQueries({ queryKey: ['pending-pickups'] }),
   })
 
   // Agregar un retiro PENDIENTE (ya existente) a esta ruta.
@@ -788,7 +935,17 @@ export default function RouteDetailPage() {
           pickups={pendingPickups ?? []}
           supplyName={supplyName}
           onAdd={(pickupId) => addExistingPickupMutation.mutate(pickupId)}
+          onEdit={openEditPickup}
           isPending={addExistingPickupMutation.isPending}
+          onDelete={(pickupId) => deletePickupMutation.mutateAsync(pickupId)}
+          deleteError={
+            deletePickupMutation.isError
+              ? {
+                  id: deletePickupMutation.variables,
+                  message: (deletePickupMutation.error as Error).message,
+                }
+              : null
+          }
         />
       </Modal>
 
@@ -924,8 +1081,8 @@ export default function RouteDetailPage() {
       {/* --- Retiro (parada para recoger insumos) --- */}
       <Modal
         open={pickupOpen}
-        onClose={() => setPickupOpen(false)}
-        title="Agregar retiro"
+        onClose={closePickup}
+        title={pickupEditId ? 'Editar retiro' : 'Agregar retiro'}
       >
         <form
           onSubmit={(e) => {
@@ -954,14 +1111,75 @@ export default function RouteDetailPage() {
               placeholder="Ej: Planta Puquén"
             />
           </div>
-          <div>
-            <Label>Dirección</Label>
-            <TextInput
-              value={pickupAddress}
-              onChange={(e) => setPickupAddress(e.target.value)}
-              placeholder="Dónde se retira"
-            />
-          </div>
+          {pickupClient ? (
+            <div className="space-y-2">
+              <div>
+                <Label>Dirección del cliente</Label>
+                <select
+                  value={
+                    pickupAddressId === NEW_ADDRESS ||
+                    (pickupAddressId === KEEP_ADDRESS && pickupAddress.trim()) ||
+                    pickupClientAddresses.some((a) => a.id === pickupAddressId)
+                      ? pickupAddressId
+                      : ''
+                  }
+                  onChange={(e) => setPickupAddressId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                >
+                  <option value="">Sin dirección</option>
+                  {pickupEditId &&
+                    pickupAddress.trim() &&
+                    !pickupClientAddresses.some(
+                      (a) => addressText(a) === pickupAddress.trim()
+                    ) && (
+                      <option value={KEEP_ADDRESS}>
+                        Actual: {pickupAddress.trim()}
+                      </option>
+                    )}
+                  {pickupClientAddresses.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label ? `${a.label} — ` : ''}
+                      {addressText(a)}
+                    </option>
+                  ))}
+                  <option value={NEW_ADDRESS}>+ Nueva dirección</option>
+                </select>
+              </div>
+              {pickupAddressId === NEW_ADDRESS && (
+                <div className="space-y-2 rounded-lg border border-sky-100 bg-sky-50/50 p-3">
+                  <div>
+                    <Label>Nueva dirección *</Label>
+                    <TextInput
+                      value={pickupNewAddress}
+                      onChange={(e) => setPickupNewAddress(e.target.value)}
+                      placeholder="Calle y número"
+                      autoFocus
+                    />
+                  </div>
+                  <div>
+                    <Label>Comuna</Label>
+                    <TextInput
+                      value={pickupNewComuna}
+                      onChange={(e) => setPickupNewComuna(e.target.value)}
+                      placeholder="Ej: Ñuñoa"
+                    />
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Se guardará también en la ficha del cliente.
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div>
+              <Label>Dirección</Label>
+              <TextInput
+                value={pickupAddress}
+                onChange={(e) => setPickupAddress(e.target.value)}
+                placeholder="Dónde se retira"
+              />
+            </div>
+          )}
 
           <div>
             <div className="mb-1 flex items-center justify-between">
@@ -1038,7 +1256,7 @@ export default function RouteDetailPage() {
             <Button
               type="button"
               variant="secondary"
-              onClick={() => setPickupOpen(false)}
+              onClick={closePickup}
             >
               Cancelar
             </Button>
@@ -1046,7 +1264,11 @@ export default function RouteDetailPage() {
               type="submit"
               disabled={!pickupValid || addPickupMutation.isPending}
             >
-              {addPickupMutation.isPending ? 'Guardando…' : 'Agregar retiro'}
+              {addPickupMutation.isPending
+                ? 'Guardando…'
+                : pickupEditId
+                  ? 'Guardar cambios'
+                  : 'Agregar retiro'}
             </Button>
           </div>
         </form>
@@ -1774,12 +1996,34 @@ function PendingPickupList({
   supplyName,
   onAdd,
   isPending,
+  onEdit,
+  onDelete,
+  deleteError,
 }: {
   pickups: PendingPickup[]
   supplyName: Map<string, string>
   onAdd: (pickupId: string) => void
   isPending: boolean
+  onEdit: (pickup: PendingPickup) => void
+  onDelete: (pickupId: string) => Promise<void>
+  deleteError: { id: string; message: string } | null
 }) {
+  // Retiro con la confirmación de borrado abierta (y el que se está borrando).
+  const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+
+  async function confirmDelete(pickupId: string) {
+    setDeletingId(pickupId)
+    try {
+      await onDelete(pickupId)
+      setConfirmId(null)
+    } catch {
+      // el error se muestra abajo (deleteError); la confirmación sigue abierta
+    } finally {
+      setDeletingId(null)
+    }
+  }
+
   if (pickups.length === 0) {
     return (
       <p className="py-6 text-center text-sm text-slate-500">
@@ -1791,32 +2035,86 @@ function PendingPickupList({
 
   return (
     <div className="max-h-96 space-y-2 overflow-y-auto">
-      {pickups.map((p) => (
-        <div
-          key={p.id}
-          className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2"
-        >
-          <div className="min-w-0">
-            <p className="flex items-center gap-2 font-medium text-slate-800">
-              <span className="truncate">{p.customer_name || 'Retiro'}</span>
-              <span className="shrink-0 rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-800">
-                Retiro
-              </span>
-            </p>
-            <p className="truncate text-sm text-slate-500">
-              {pickupItemsText(p, supplyName)}
-              {p.address ? ` · ${p.address}` : ''}
-            </p>
-          </div>
-          <Button
-            variant="secondary"
-            onClick={() => onAdd(p.id)}
-            disabled={isPending}
+      {pickups.map((p) =>
+        confirmId === p.id ? (
+          <div
+            key={p.id}
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2"
           >
-            Agregar
-          </Button>
-        </div>
-      ))}
+            <p className="min-w-0 text-sm text-red-800">
+              ¿Eliminar el retiro{' '}
+              <strong>{p.customer_name || 'sin nombre'}</strong>? No se puede
+              deshacer.
+              {deleteError?.id === p.id && (
+                <span className="mt-1 block text-red-600">
+                  Error: {deleteError.message}
+                </span>
+              )}
+            </p>
+            <div className="flex shrink-0 gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => setConfirmId(null)}
+                disabled={deletingId === p.id}
+              >
+                Cancelar
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => confirmDelete(p.id)}
+                disabled={deletingId === p.id}
+              >
+                {deletingId === p.id ? 'Eliminando…' : 'Eliminar'}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div
+            key={p.id}
+            className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 px-3 py-2"
+          >
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 font-medium text-slate-800">
+                <span className="truncate">{p.customer_name || 'Retiro'}</span>
+                <span className="shrink-0 rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-800">
+                  Retiro
+                </span>
+              </p>
+              <p className="truncate text-sm text-slate-500">
+                {pickupItemsText(p, supplyName)}
+                {p.address ? ` · ${p.address}` : ''}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                variant="secondary"
+                onClick={() => onAdd(p.id)}
+                disabled={isPending}
+              >
+                Agregar
+              </Button>
+              <button
+                type="button"
+                onClick={() => onEdit(p)}
+                className="rounded-lg px-2 py-2 text-slate-400 hover:bg-sky-50 hover:text-sky-600"
+                aria-label="Editar retiro"
+                title="Editar retiro"
+              >
+                ✏️
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmId(p.id)}
+                className="rounded-lg px-2 py-2 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                aria-label="Eliminar retiro"
+                title="Eliminar retiro"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )
+      )}
     </div>
   )
 }
