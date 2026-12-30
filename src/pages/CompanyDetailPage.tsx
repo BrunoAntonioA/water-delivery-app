@@ -7,6 +7,7 @@ import { CompanyUsers } from '../components/CompanyUsers'
 import { CompanySubscription } from '../components/CompanySubscription'
 import { CompanyBackup } from '../components/CompanyBackup'
 import { CompanyClientsExport } from '../components/CompanyClientsExport'
+import { CompanyRoleModules } from '../components/CompanyRoleModules'
 import {
   CollapsibleCard,
   EmptyState,
@@ -157,6 +158,13 @@ export default function CompanyDetailPage() {
           )}
         </CollapsibleCard>
       )}
+
+      <CollapsibleCard
+        title="Módulos por rol"
+        subtitle="Qué módulos ve cada rol en esta empresa: el predeterminado (módulo Roles) o una configuración propia."
+      >
+        <CompanyRoleModules companyId={company.id} />
+      </CollapsibleCard>
 
       <CompanyBackup companyId={company.id} companyName={company.name} />
 

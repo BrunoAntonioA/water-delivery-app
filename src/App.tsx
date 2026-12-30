@@ -3,7 +3,13 @@ import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { useAuth } from './lib/auth'
 import { getTrialPlan } from './api/billing'
-import { effectiveModules, ROLE_LABELS, type ModuleKey } from './types/auth'
+import {
+  effectiveModules,
+  ROLE_LABELS,
+  type ModuleKey,
+  type RoleModulesConfig,
+} from './types/auth'
+import { loadCompanyRoleModules, loadGlobalRoleModules } from './api/roleModules'
 import {
   subscriptionActive,
   accessDaysLeft,
@@ -22,6 +28,48 @@ function useTrialModules(): ModuleKey[] | undefined {
     staleTime: 5 * 60_000,
   })
   return data?.modules as ModuleKey[] | undefined
+}
+
+/**
+ * Módulos por rol que configura el superadmin: el predeterminado (módulo Roles)
+ * con encima la personalización de la empresa del usuario (Empresas → detalle).
+ * `loading` es true sólo la primera vez (sin nada en caché): mientras tanto no
+ * se arma el menú, para no redirigir a alguien fuera de un módulo que sí tiene.
+ * Si algo falla se usa el nivel anterior (y en último caso, el código).
+ */
+function useRoleModulesConfig(
+  companyId: string | null | undefined,
+  enabled: boolean
+): {
+  config: RoleModulesConfig | undefined
+  loading: boolean
+} {
+  // Sin reintentos: si falla, se arma el menú al tiro con el nivel anterior (el
+  // error no queda en caché y se vuelve a intentar en la próxima carga).
+  const global = useQuery({
+    queryKey: ['role-modules', 'global'],
+    queryFn: loadGlobalRoleModules,
+    staleTime: 5 * 60_000,
+    retry: false,
+    enabled,
+  })
+  const withCompany = enabled && Boolean(companyId)
+  const company = useQuery({
+    queryKey: ['role-modules', 'company', companyId],
+    queryFn: () => loadCompanyRoleModules(companyId!),
+    staleTime: 5 * 60_000,
+    retry: false,
+    enabled: withCompany,
+  })
+  const config =
+    global.data || company.data
+      ? { ...global.data, ...company.data }
+      : undefined
+  return {
+    config,
+    loading:
+      (enabled && global.isPending) || (withCompany && company.isPending),
+  }
 }
 import { Button, Spinner } from './components/ui'
 import { BillingWall } from './components/BillingWall'
@@ -42,6 +90,7 @@ import TemplatesPage from './pages/TemplatesPage'
 import UsersPage from './pages/UsersPage'
 import CompaniesPage from './pages/CompaniesPage'
 import PlansPage from './pages/PlansPage'
+import RolesPage from './pages/RolesPage'
 import SubscriptionPage from './pages/SubscriptionPage'
 import SubscriptionsPage from './pages/SubscriptionsPage'
 import SignupPage from './pages/SignupPage'
@@ -72,6 +121,7 @@ const NAV: {
   { module: 'empresas', to: '/empresas', label: 'Empresas', icon: '🏢' },
   { module: 'suscripciones', to: '/suscripciones', label: 'Suscripciones', icon: '💰' },
   { module: 'planes', to: '/planes', label: 'Planes', icon: '🏷️' },
+  { module: 'roles', to: '/roles', label: 'Roles', icon: '🧩' },
 ]
 
 // Ruta protegida: si el rol no puede ver el módulo, redirige a su primer módulo.
@@ -86,12 +136,18 @@ function Protected({
 }) {
   const { profile, company, subscription } = useAuth()
   const trialModules = useTrialModules()
+  const { config: roleConfig } = useRoleModulesConfig(
+    profile?.company_id,
+    Boolean(profile && profile.role !== 'superadmin')
+  )
   const companyModules = resolvedCompanyModules(
     subscription,
     company?.modules,
     trialModules
   )
-  const allowed = profile ? effectiveModules(profile.role, companyModules) : []
+  const allowed = profile
+    ? effectiveModules(profile.role, companyModules, roleConfig)
+    : []
   if (!profile || !allowed.includes(module)) {
     return <Navigate to={home} replace />
   }
@@ -148,6 +204,10 @@ export default function App() {
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
   const trialModules = useTrialModules()
+  const roleModules = useRoleModulesConfig(
+    profile?.company_id,
+    Boolean(session && profile && profile.role !== 'superadmin')
+  )
 
   // Nueva contraseña: se llega por el enlace de recuperación (crea una sesión
   // temporal), así que debe mostrarse siempre, sin importar el estado de auth.
@@ -223,15 +283,18 @@ export default function App() {
     )
   }
 
+  // Primera carga de los módulos por rol (luego quedan en caché).
+  if (roleModules.loading) return <LoadingScreen />
+
   // Durante la prueba se otorgan los módulos del plan "Prueba" (editable en el
   // módulo Planes); con plan activo, los del plan; si no (empresa "legado"), su
-  // lista manual.
+  // lista manual. A eso se suman los módulos de su rol (editables en "Roles").
   const companyModules = resolvedCompanyModules(
     subscription,
     company?.modules,
     trialModules
   )
-  const allowed = effectiveModules(profile.role, companyModules)
+  const allowed = effectiveModules(profile.role, companyModules, roleModules.config)
   const navItems = NAV.filter((n) => allowed.includes(n.module))
   const home = navItems[0]?.to ?? '/'
   const trialDaysLeft =
@@ -246,7 +309,8 @@ export default function App() {
         <div>
           <p className="font-semibold text-slate-900">Sin módulos habilitados</p>
           <p className="text-sm text-slate-500">
-            Tu empresa no tiene módulos activos. Contacta a tu administrador.
+            Tu empresa o tu rol no tienen módulos activos. Contacta a tu
+            administrador.
           </p>
         </div>
         <Button variant="secondary" onClick={signOut}>
@@ -471,6 +535,14 @@ export default function App() {
             element={
               <Protected module="planes" home={home}>
                 <PlansPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/roles"
+            element={
+              <Protected module="roles" home={home}>
+                <RolesPage />
               </Protected>
             }
           />

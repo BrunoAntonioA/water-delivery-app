@@ -2126,3 +2126,90 @@ begin
   update prepayments set refunded_at = now(), refund_amount = v_total where id = p_id;
 end$$;
 grant execute on function public.refund_prepayment(uuid) to authenticated;
+
+-- ============================================================================
+-- Módulos por rol (configurables por el superadmin desde el módulo "Roles")
+-- ============================================================================
+-- Qué módulos del menú ve cada rol de EMPRESA (admin, operador, repartidor).
+-- El superadmin tiene sus módulos fijos en el código (no se configura aquí, para
+-- que nunca pueda quedar sin acceso). Esto controla la NAVEGACIÓN: los permisos
+-- sobre los datos siguen siendo los del RLS de cada tabla (p. ej. el repartidor
+-- sólo ve pedidos de sus rutas aunque se le habilite "Pedidos"). Además, cada
+-- empresa sólo ve los módulos de su plan.
+create table if not exists role_modules (
+  role       user_role primary key,
+  modules    text[] not null default '{}',
+  updated_at timestamptz not null default now(),
+  updated_by uuid,
+  constraint role_modules_company_role check (role <> 'superadmin'),
+  -- Sólo módulos de empresa (nunca los exclusivos del superadmin).
+  constraint role_modules_known check (
+    modules <@ array[
+      'rutas', 'entregas', 'pedidos', 'clientes', 'productos', 'costos',
+      'abastecimiento', 'reportes', 'plantillas', 'usuarios', 'suscripcion'
+    ]::text[]
+  )
+);
+
+-- Semilla = lo que estaba fijo en el código (no pisa una configuración existente).
+insert into role_modules (role, modules) values
+  ('admin', array['pedidos', 'reportes', 'entregas', 'rutas', 'clientes',
+                  'productos', 'costos', 'abastecimiento', 'plantillas',
+                  'usuarios', 'suscripcion']),
+  ('operador', array['pedidos', 'reportes', 'clientes', 'productos', 'costos',
+                     'abastecimiento']),
+  ('repartidor', array['rutas', 'entregas', 'costos'])
+on conflict (role) do nothing;
+
+create or replace function public.touch_role_modules()
+returns trigger language plpgsql set search_path = public as $$
+begin
+  new.updated_at := now();
+  new.updated_by := auth.uid();
+  return new;
+end$$;
+drop trigger if exists role_modules_touch on role_modules;
+create trigger role_modules_touch before update on role_modules
+  for each row execute function public.touch_role_modules();
+
+alter table role_modules enable row level security;
+-- Todos los usuarios con sesión la leen (la app arma el menú con ella).
+drop policy if exists "role_modules_read" on role_modules;
+create policy "role_modules_read" on role_modules for select
+  to authenticated using (true);
+-- Sólo el superadmin la modifica.
+drop policy if exists "role_modules_superadmin" on role_modules;
+create policy "role_modules_superadmin" on role_modules for all
+  using (is_superadmin()) with check (is_superadmin());
+
+-- Personalización POR EMPRESA: si una empresa tiene fila para un rol, ese rol
+-- usa estos módulos en esa empresa en vez de los predeterminados (role_modules).
+-- Sin fila = usa el predeterminado. Se edita en Empresas → detalle.
+create table if not exists company_role_modules (
+  company_id uuid not null references companies (id) on delete cascade,
+  role       user_role not null,
+  modules    text[] not null default '{}',
+  updated_at timestamptz not null default now(),
+  updated_by uuid,
+  primary key (company_id, role),
+  constraint company_role_modules_company_role check (role <> 'superadmin'),
+  constraint company_role_modules_known check (
+    modules <@ array[
+      'rutas', 'entregas', 'pedidos', 'clientes', 'productos', 'costos',
+      'abastecimiento', 'reportes', 'plantillas', 'usuarios', 'suscripcion'
+    ]::text[]
+  )
+);
+
+drop trigger if exists company_role_modules_touch on company_role_modules;
+create trigger company_role_modules_touch before update on company_role_modules
+  for each row execute function public.touch_role_modules();
+
+alter table company_role_modules enable row level security;
+-- Cada usuario lee la de SU empresa (para armar su menú); el superadmin, todas.
+drop policy if exists "company_role_modules_read" on company_role_modules;
+create policy "company_role_modules_read" on company_role_modules for select
+  using (is_superadmin() or company_id = my_company_id());
+drop policy if exists "company_role_modules_superadmin" on company_role_modules;
+create policy "company_role_modules_superadmin" on company_role_modules for all
+  using (is_superadmin()) with check (is_superadmin());

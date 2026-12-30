@@ -32,14 +32,20 @@ export type ModuleKey =
   | 'empresas'
   | 'suscripciones'
   | 'planes'
+  | 'roles'
 
 // Módulos "de cuenta": siempre visibles para quien tenga el rol, sin depender
 // del plan de la empresa (p. ej. ver y pagar la suscripción).
 export const ALWAYS_ON_MODULES: ModuleKey[] = ['suscripcion']
 
-// Qué módulos puede ver cada rol.
+/**
+ * Módulos PREDETERMINADOS de cada rol. Los de los roles de empresa se pueden
+ * cambiar sin desplegar desde el módulo "Roles" (tabla role_modules); estos
+ * valores se usan si esa configuración no se pudo cargar. Los del superadmin
+ * son fijos (nunca puede quedar sin acceso).
+ */
 export const ROLE_MODULES: Record<Role, ModuleKey[]> = {
-  superadmin: ['empresas', 'suscripciones', 'planes'],
+  superadmin: ['empresas', 'suscripciones', 'planes', 'roles'],
   admin: [
     'pedidos',
     'reportes',
@@ -89,6 +95,39 @@ export const COMPANY_MODULES: ModuleKey[] = [
   'usuarios',
 ]
 
+/** Roles cuyos módulos configura el superadmin en el módulo "Roles". */
+export const CONFIGURABLE_ROLES: Role[] = ['admin', 'operador', 'repartidor']
+
+/** Módulos que se pueden asignar a un rol de empresa (orden del menú). */
+export const ROLE_ASSIGNABLE_MODULES: ModuleKey[] = [
+  ...COMPANY_MODULES,
+  'suscripcion',
+]
+
+/** Configuración de módulos por rol cargada de la BD (role_modules). */
+export type RoleModulesConfig = Partial<Record<Role, ModuleKey[]>>
+
+/**
+ * Avisos: módulos que se pueden habilitar a un rol pero cuyos datos el rol sólo
+ * ve en parte (o no ve) por los permisos de la base de datos (RLS).
+ */
+export const ROLE_MODULE_NOTES: Partial<
+  Record<Role, Partial<Record<ModuleKey, string>>>
+> = {
+  operador: {
+    usuarios: 'Sólo un administrador puede crear o editar usuarios.',
+    suscripcion: 'Puede ver la suscripción, pero sólo un administrador puede pagar.',
+  },
+  repartidor: {
+    pedidos: 'Sólo verá los pedidos de sus rutas (y no los prepagos).',
+    reportes: 'Sólo verá los pedidos de sus rutas.',
+    abastecimiento: 'No tiene permiso sobre suministros: no verá datos.',
+    costos: 'Sólo ve y registra sus propios costos.',
+    usuarios: 'Sólo un administrador puede crear o editar usuarios.',
+    suscripcion: 'Puede ver la suscripción, pero sólo un administrador puede pagar.',
+  },
+}
+
 export const MODULE_LABELS: Record<ModuleKey, string> = {
   pedidos: 'Pedidos',
   reportes: 'Reportes',
@@ -104,6 +143,22 @@ export const MODULE_LABELS: Record<ModuleKey, string> = {
   empresas: 'Empresas',
   suscripciones: 'Suscripciones',
   planes: 'Planes',
+  roles: 'Roles',
+}
+
+/**
+ * Módulos de un rol: los configurados por el superadmin (role_modules) o, si no
+ * hay configuración cargada para ese rol, los predeterminados. Un rol de empresa
+ * nunca recibe módulos exclusivos del superadmin.
+ */
+export function roleModulesFor(
+  role: Role,
+  config: RoleModulesConfig | undefined | null
+): ModuleKey[] {
+  if (role === 'superadmin') return ROLE_MODULES.superadmin
+  const configured = config?.[role]
+  if (!configured) return ROLE_MODULES[role]
+  return ROLE_ASSIGNABLE_MODULES.filter((m) => configured.includes(m))
 }
 
 /**
@@ -113,9 +168,10 @@ export const MODULE_LABELS: Record<ModuleKey, string> = {
  */
 export function effectiveModules(
   role: Role,
-  companyModules: ModuleKey[] | undefined | null
+  companyModules: ModuleKey[] | undefined | null,
+  roleConfig?: RoleModulesConfig | null
 ): ModuleKey[] {
-  const roleModules = ROLE_MODULES[role]
+  const roleModules = roleModulesFor(role, roleConfig)
   if (role === 'superadmin' || !companyModules) return roleModules
   return roleModules.filter(
     (m) => companyModules.includes(m) || ALWAYS_ON_MODULES.includes(m)
