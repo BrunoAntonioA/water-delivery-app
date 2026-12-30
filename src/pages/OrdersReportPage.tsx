@@ -1,9 +1,15 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  getOrdersCashSummary,
+  getOrdersReport,
   listOrders,
   listOrdersByRouteDate,
+  listReportOrderDetails,
   listUnpaidOrders,
+  type OrdersReportFilters,
+  type OrdersReportResult,
+  type ReportOrderRow,
 } from '../api/orders'
 import { ALL_TIME, currentMonthRange, sameRange } from '../lib/dateRange'
 import { listClients } from '../api/clients'
@@ -33,7 +39,6 @@ import {
   toLocalDateStr,
 } from '../lib/format'
 import {
-  isFullyPrepaid,
   orderClientName,
   orderPaymentList,
   paidWithMethod,
@@ -70,14 +75,6 @@ const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
   { value: 'prepaid', label: 'Prepagos' },
 ]
 
-/**
- * Fila del reporte de pedidos: un pedido, o una compra de PREPAGO (el dinero
- * entra ahí; sus entregas valen $0), para que el total refleje lo cobrado.
- */
-type ReportRow =
-  | { kind: 'order'; key: string; date: string; order: OrderDetail }
-  | { kind: 'prepayment'; key: string; date: string; p: Prepayment }
-
 /** Detalle de productos de un pedido; las líneas de prepago se marcan. */
 const orderItemsText = (o: OrderDetail) =>
   o.items
@@ -86,6 +83,30 @@ const orderItemsText = (o: OrderDetail) =>
         `${it.quantity} x ${it.product?.name ?? 'Producto'}${it.prepayment_id ? ' (prepago)' : ''}`
     )
     .join('; ')
+
+/** ¿Entrega 100% de prepago? (pagada, $0 y todas sus líneas de prepago). */
+const reportFullyPrepaid = (o: ReportOrderRow) =>
+  o.paid && o.total === 0 && o.lineCount > 0 && o.prepaidLines === o.lineCount
+
+/** Etiqueta de la columna Pago de un pedido del reporte. */
+const reportPaymentLabel = (o: ReportOrderRow, empty: string) =>
+  reportFullyPrepaid(o)
+    ? 'Prepago'
+    : o.paid
+      ? orderPaymentList(o)
+          .map((p) => PAYMENT_LABELS[p.method])
+          .join(' + ') || empty
+      : empty
+
+/** Métodos de pago de una compra de prepago. */
+const prepaymentMethods = (payments: { method: PaymentMethod }[]) =>
+  payments.map((x) => PAYMENT_LABELS[x.method]).join(' + ')
+
+/**
+ * Más filas que esto no caben en un PDF razonable (y descargarlas sería lento):
+ * se pide acotar el período o los filtros.
+ */
+const MAX_PDF_ROWS = 5000
 
 const prepaymentItemsText = (p: Prepayment) =>
   p.items
@@ -103,6 +124,7 @@ const PAID_FILTERS: { value: PaidFilter; label: string }[] = [
 
 export default function OrdersReportPage() {
   const { company } = useAuth()
+  const qc = useQueryClient()
   const [tab, setTab] = useState<'pedidos' | 'repartidores' | 'caja'>('pedidos')
   // Pestaña Pedidos: rango por fecha de CREACIÓN. Arranca en el mes actual y se
   // filtra EN EL SERVIDOR (ahorro de egress). Cada pestaña pide sus propios
@@ -110,13 +132,6 @@ export default function OrdersReportPage() {
   const [defaultRange] = useState(currentMonthRange)
   const [fromDate, setFromDate] = useState(defaultRange.from)
   const [toDate, setToDate] = useState(defaultRange.to)
-  const ordersQuery = useQuery({
-    queryKey: ['orders', 'report', { from: fromDate, to: toDate }],
-    queryFn: () => listOrders({ from: fromDate, to: toDate }),
-    enabled: tab === 'pedidos',
-    placeholderData: keepPreviousData,
-  })
-  const { data: orders, isLoading } = ordersQuery
   const { data: clients } = useQuery({
     queryKey: ['clients'],
     queryFn: listClients,
@@ -134,16 +149,19 @@ export default function OrdersReportPage() {
     queryFn: listSupplies,
   })
 
-  // Prepagos: filas del reporte de pedidos y ingresos/devoluciones del flujo de
-  // caja (tabla pequeña).
+  // Prepagos: ingresos/devoluciones del flujo de caja y detalle del PDF de
+  // pedidos (tabla pequeña).
   const prepaymentsQuery = useQuery({
     queryKey: ['prepayments'],
     queryFn: listPrepayments,
     enabled: tab === 'caja' || tab === 'pedidos',
   })
   const prepayments = prepaymentsQuery.data
-  // Pestaña Pedidos: algún dato aún es del período anterior (o no llega).
-  const refreshing = isRefreshing(ordersQuery, prepaymentsQuery)
+  // Para mostrar los productos de un prepago al pasar el mouse en el reporte.
+  const prepaymentsById = useMemo(
+    () => new Map((prepayments ?? []).map((p) => [p.id, p])),
+    [prepayments]
+  )
   // Cada pestaña "registra" su exportador; el botón del encabezado ejecuta el
   // de la pestaña activa, para que el botón se vea igual en todas.
   const exporterRef = useRef<null | (() => void)>(null)
@@ -161,106 +179,38 @@ export default function OrdersReportPage() {
   const [driverId, setDriverId] = useState('')
   const [page, setPage] = useState(1)
 
-  // Repartidores presentes en los pedidos (para el filtro).
-  const drivers = useMemo(() => {
-    const m = new Map<string, string>()
-    for (const o of orders ?? []) {
-      if (o.driverId) m.set(o.driverId, o.driverName || 'Sin nombre')
-    }
-    return Array.from(m, ([id, name]) => ({ id, name })).sort((a, b) =>
-      a.name.localeCompare(b.name)
-    )
-  }, [orders])
+  // Filtros del reporte: se aplican EN EL SERVIDOR (función orders_report), que
+  // devuelve sólo la página visible + conteos y total de TODO el resultado. Así
+  // "Todo el historial" pesa lo mismo que un mes.
+  const filters: OrdersReportFilters = {
+    from: fromDate,
+    to: toDate,
+    clientId: clientId || null,
+    driverId: driverId || null,
+    method: paymentFilter === 'all' ? null : paymentFilter,
+    paid: paidFilter === 'all' ? null : paidFilter === 'paid',
+    status: statusFilter === 'all' ? null : statusFilter,
+  }
+  const reportQuery = useQuery({
+    queryKey: ['orders', 'report', filters, page],
+    queryFn: () => getOrdersReport(filters, PAGE_SIZE, (page - 1) * PAGE_SIZE),
+    enabled: tab === 'pedidos',
+    placeholderData: keepPreviousData,
+  })
+  const report = reportQuery.data
+  const isLoading = reportQuery.isLoading
+  // Algún dato aún es de los filtros anteriores (o no llega).
+  const refreshing = isRefreshing(reportQuery)
+  const orderCount = report?.orderCount ?? 0
+  const prepaymentCount = report?.prepaymentCount ?? 0
+  const rowCount = orderCount + prepaymentCount
+  const totalSum = report?.total ?? 0
+  const pageItems = report?.rows ?? []
+  // Repartidores con pedidos en el período (los calcula el servidor).
+  const drivers = report?.drivers ?? []
 
-  const filtered = useMemo(() => {
-    return (orders ?? []).filter((o) => {
-      // Rango de fechas: 'YYYY-MM-DD' se compara lexicográficamente (= por fecha).
-      const date = toLocalDateStr(o.created_at)
-      if (fromDate && date < fromDate) return false
-      if (toDate && date > toDate) return false
-      if (clientId && o.client_id !== clientId) return false
-      if (driverId && o.driverId !== driverId) return false
-      if (paymentFilter !== 'all' && o.payment_method !== paymentFilter)
-        return false
-      if (paidFilter === 'paid' && !o.paid) return false
-      if (paidFilter === 'unpaid' && o.paid) return false
-      if (statusFilter !== 'all' && o.status !== statusFilter) return false
-      return true
-    })
-  }, [
-    orders,
-    fromDate,
-    toDate,
-    statusFilter,
-    paidFilter,
-    clientId,
-    driverId,
-    paymentFilter,
-  ])
-
-  // Compras de prepago del período (por FECHA DE PAGO), con los mismos filtros
-  // que aplican: no tienen repartidor ni estado de entrega y siempre están pagadas.
-  const filteredPrepayments = useMemo(() => {
-    if (driverId || paidFilter === 'unpaid') return []
-    if (statusFilter !== 'all' && statusFilter !== 'prepaid') return []
-    return (prepayments ?? []).filter((p) => {
-      const date = toLocalDateStr(p.paid_at)
-      if (fromDate && date < fromDate) return false
-      if (toDate && date > toDate) return false
-      if (clientId && p.client_id !== clientId) return false
-      if (
-        paymentFilter !== 'all' &&
-        !p.payments.some((x) => x.method === paymentFilter)
-      )
-        return false
-      return true
-    })
-  }, [
-    prepayments,
-    fromDate,
-    toDate,
-    clientId,
-    driverId,
-    paidFilter,
-    statusFilter,
-    paymentFilter,
-  ])
-
-  // Pedidos + prepagos, del más nuevo al más antiguo.
-  const rows = useMemo((): ReportRow[] => {
-    const list: ReportRow[] = [
-      ...filtered.map((o) => ({
-        kind: 'order' as const,
-        key: o.id,
-        date: o.created_at,
-        order: o,
-      })),
-      ...filteredPrepayments.map((p) => ({
-        kind: 'prepayment' as const,
-        key: `pp-${p.id}`,
-        date: p.paid_at,
-        p,
-      })),
-    ]
-    return list.sort((a, b) => b.date.localeCompare(a.date))
-  }, [filtered, filteredPrepayments])
-
-  // Total cobrado: pedidos + prepagos vigentes (un prepago anulado se devolvió).
-  const totalSum = useMemo(
-    () =>
-      filtered.reduce((sum, o) => sum + Number(o.total), 0) +
-      filteredPrepayments
-        .filter((p) => !p.refunded_at)
-        .reduce((sum, p) => sum + Number(p.total), 0),
-    [filtered, filteredPrepayments]
-  )
-
-  const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE))
+  const pageCount = Math.max(1, Math.ceil(rowCount / PAGE_SIZE))
   const currentPage = Math.min(page, pageCount)
-  const pageItems = rows.slice(
-    (currentPage - 1) * PAGE_SIZE,
-    currentPage * PAGE_SIZE
-  )
 
   const hasFilters = Boolean(
     !sameRange({ from: fromDate, to: toDate }, defaultRange) ||
@@ -282,13 +232,45 @@ export default function OrdersReportPage() {
     setPage(1)
   }
 
-  function exportPdf() {
-    if (rows.length === 0) return
-    const counts = [`${filtered.length} pedidos`]
-    if (filteredPrepayments.length > 0) {
-      counts.push(`${filteredPrepayments.length} prepagos`)
+  // El PDF necesita TODAS las filas del resultado y su detalle (teléfono,
+  // dirección, productos): se piden sólo al exportar.
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
+
+  async function exportPdf() {
+    if (rowCount === 0 || exporting) return
+    if (rowCount > MAX_PDF_ROWS) {
+      setExportError(
+        `Son ${rowCount.toLocaleString('es-CL')} filas: demasiadas para un PDF (máximo ${MAX_PDF_ROWS.toLocaleString('es-CL')}). Acota el período o los filtros.`
+      )
+      return
     }
-    const subtitle = `${counts.join(' · ')} · Total ${formatMoney(totalSum)} · Generado ${new Date().toLocaleDateString('es-CL')}`
+    setExporting(true)
+    setExportError(null)
+    let all: OrdersReportResult
+    let details: Map<string, OrderDetail>
+    let prepById: Map<string, Prepayment>
+    try {
+      all = await getOrdersReport(filters, null)
+      const orderIds = all.rows.filter((x) => x.kind === 'order').map((x) => x.id)
+      const [d, preps] = await Promise.all([
+        listReportOrderDetails(orderIds),
+        all.prepaymentCount > 0
+          ? qc.fetchQuery({ queryKey: ['prepayments'], queryFn: listPrepayments })
+          : Promise.resolve([] as Prepayment[]),
+      ])
+      details = d
+      prepById = new Map(preps.map((p) => [p.id, p]))
+    } catch (e) {
+      setExportError(`No se pudo preparar el PDF: ${(e as Error).message}`)
+      setExporting(false)
+      return
+    }
+    setExporting(false)
+
+    const counts = [`${all.orderCount} pedidos`]
+    if (all.prepaymentCount > 0) counts.push(`${all.prepaymentCount} prepagos`)
+    const subtitle = `${counts.join(' · ')} · Total ${formatMoney(all.total)} · Generado ${new Date().toLocaleDateString('es-CL')}`
     const r = makeReportDoc('Reporte de pedidos', company?.name, subtitle, true)
     addReportTable(
       r,
@@ -304,47 +286,40 @@ export default function OrdersReportPage() {
         'Estado',
         'Pago',
       ],
-      rows.map((row) => {
+      all.rows.map((row) => {
         if (row.kind === 'prepayment') {
-          const p = row.p
+          const p = prepById.get(row.id)
           return [
-            formatDatePart(p.paid_at),
+            formatDatePart(row.at),
             '—',
-            prepaymentClientName(p),
+            row.clientName,
             '',
-            p.client?.phone ?? '',
+            p?.client?.phone ?? '',
             '',
-            prepaymentItemsText(p),
-            p.refunded_at
-              ? `${formatMoney(Number(p.total))} (devuelto)`
-              : formatMoney(Number(p.total)),
-            p.refunded_at ? 'Prepago anulado' : 'Prepago (compra)',
-            p.payments.map((x) => PAYMENT_LABELS[x.method]).join(' + '),
+            p ? prepaymentItemsText(p) : '',
+            row.refundedAt
+              ? `${formatMoney(row.total)} (devuelto)`
+              : formatMoney(row.total),
+            row.refundedAt ? 'Prepago anulado' : 'Prepago (compra)',
+            prepaymentMethods(row.payments),
           ]
         }
-        const o = row.order
-        const fromPrepaid = o.items.some((it) => it.prepayment_id)
+        const d = details.get(row.id)
         return [
-          formatDatePart(o.created_at),
-          o.routeDate ? formatDateShort(o.routeDate) : '—',
-          orderClientName(o),
-          o.driverName ?? '',
-          o.client?.phone ?? '',
-          o.address
-            ? [o.address.address, o.address.comuna].filter(Boolean).join(', ')
+          formatDatePart(row.at),
+          row.routeDate ? formatDateShort(row.routeDate) : '—',
+          row.clientName,
+          row.driverName ?? '',
+          d?.client?.phone ?? '',
+          d?.address
+            ? [d.address.address, d.address.comuna].filter(Boolean).join(', ')
             : '',
-          orderItemsText(o),
-          formatMoney(o.total),
-          fromPrepaid
-            ? `${STATUS_LABELS[o.status]} · de prepago`
-            : STATUS_LABELS[o.status],
-          isFullyPrepaid(o)
-            ? 'Prepago'
-            : o.paid
-              ? orderPaymentList(o)
-                  .map((p) => PAYMENT_LABELS[p.method])
-                  .join(' + ')
-              : '',
+          d ? orderItemsText(d) : '',
+          formatMoney(row.total),
+          row.prepaidLines > 0
+            ? `${STATUS_LABELS[row.status]} · de prepago`
+            : STATUS_LABELS[row.status],
+          reportPaymentLabel(row, ''),
         ]
       })
     )
@@ -361,15 +336,15 @@ export default function OrdersReportPage() {
             variant="secondary"
             disabled={
               tab === 'pedidos'
-                ? rows.length === 0 || refreshing
+                ? rowCount === 0 || refreshing || exporting
                 : !childCanExport
             }
             onClick={() => {
-              if (tab === 'pedidos') exportPdf()
+              if (tab === 'pedidos') void exportPdf()
               else exporterRef.current?.()
             }}
           >
-            ⬇ Descargar PDF
+            {tab === 'pedidos' && exporting ? 'Preparando PDF…' : '⬇ Descargar PDF'}
           </Button>
         }
       />
@@ -549,19 +524,38 @@ export default function OrdersReportPage() {
         )}
       </Card>
 
-      <LoadingArea loading={refreshing}>
+      {exportError && (
+        <p className="mb-3 text-sm text-red-600">{exportError}</p>
+      )}
+      {reportQuery.isError && (
+        <div className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+          <span>
+            No se pudieron cargar los pedidos:{' '}
+            {(reportQuery.error as Error).message}
+          </span>
+          <Button
+            variant="secondary"
+            onClick={() => reportQuery.refetch()}
+            disabled={reportQuery.isFetching}
+          >
+            Reintentar
+          </Button>
+        </div>
+      )}
+      <LoadingArea loading={refreshing && !reportQuery.isError}>
       {/* --- Resumen --- */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-sm">
         <span className="text-slate-500">
-          {filtered.length} {filtered.length === 1 ? 'pedido' : 'pedidos'}
-          {filteredPrepayments.length > 0 &&
-            ` · ${filteredPrepayments.length} ${
-              filteredPrepayments.length === 1 ? 'prepago' : 'prepagos'
+          {orderCount.toLocaleString('es-CL')}{' '}
+          {orderCount === 1 ? 'pedido' : 'pedidos'}
+          {prepaymentCount > 0 &&
+            ` · ${prepaymentCount.toLocaleString('es-CL')} ${
+              prepaymentCount === 1 ? 'prepago' : 'prepagos'
             }`}
         </span>
         <span className="flex items-center gap-1.5 font-semibold text-slate-900">
           Total: {formatMoney(totalSum)}
-          {filteredPrepayments.length > 0 && (
+          {prepaymentCount > 0 && (
             <InfoHint text="Incluye los prepagos (el dinero se cobra al comprar el prepago; sus entregas valen $0). No incluye prepagos anulados." />
           )}
         </span>
@@ -569,7 +563,7 @@ export default function OrdersReportPage() {
 
       {isLoading ? (
         <Spinner />
-      ) : rows.length === 0 ? (
+      ) : rowCount === 0 && !reportQuery.isError ? (
         <EmptyState>No hay pedidos con esos filtros.</EmptyState>
       ) : (
         <>
@@ -591,78 +585,73 @@ export default function OrdersReportPage() {
                 <tbody>
                   {pageItems.map((row) => {
                     if (row.kind === 'prepayment') {
-                      const p = row.p
+                      const full = prepaymentsById.get(row.id)
                       return (
                         <tr
-                          key={row.key}
+                          key={`pp-${row.id}`}
                           className="border-b border-slate-100 bg-violet-50/40 last:border-0 [&>td]:text-center"
                         >
                           <td className="whitespace-nowrap px-3 py-2 text-slate-500">
-                            {formatDatePart(p.paid_at)}
+                            {formatDatePart(row.at)}
                           </td>
                           <td className="px-3 py-2 text-slate-400">—</td>
                           <td className="px-3 py-2 font-medium text-slate-800">
-                            {prepaymentClientName(p)}
+                            {row.clientName}
                           </td>
                           <td className="px-3 py-2 text-slate-400">—</td>
                           <td
                             className="px-3 py-2 text-slate-600"
-                            title={prepaymentItemsText(p)}
+                            title={full ? prepaymentItemsText(full) : undefined}
                           >
-                            {p.items.reduce((s, it) => s + it.quantity, 0)}
+                            {row.itemCount}
                           </td>
                           <td
                             className={`whitespace-nowrap px-3 py-2 font-medium ${
-                              p.refunded_at
+                              row.refundedAt
                                 ? 'text-slate-400 line-through'
                                 : 'text-slate-800'
                             }`}
                           >
-                            {formatMoney(Number(p.total))}
+                            {formatMoney(row.total)}
                           </td>
                           <td className="px-3 py-2">
                             <span
                               className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
-                                p.refunded_at
+                                row.refundedAt
                                   ? 'bg-slate-200 text-slate-600'
                                   : 'bg-violet-100 text-violet-800'
                               }`}
                               title={
-                                p.refunded_at
-                                  ? `Anulado: devolución el ${formatDatePart(p.refunded_at)}`
+                                row.refundedAt
+                                  ? `Anulado: devolución el ${formatDatePart(row.refundedAt)}`
                                   : 'Compra de prepago: el dinero entra aquí; sus entregas valen $0'
                               }
                             >
-                              {p.refunded_at ? 'Prepago anulado' : 'Prepago'}
+                              {row.refundedAt ? 'Prepago anulado' : 'Prepago'}
                             </span>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2 text-slate-600">
-                            {p.payments
-                              .map((x) => PAYMENT_LABELS[x.method])
-                              .join(' + ') || '—'}
+                            {prepaymentMethods(row.payments) || '—'}
                           </td>
                         </tr>
                       )
                     }
-                    const o = row.order
-                    const itemCount = o.items.reduce(
-                      (s, it) => s + it.quantity,
-                      0
-                    )
-                    const fromPrepaid = o.items.some((it) => it.prepayment_id)
+                    const o = row
+                    const itemCount = o.itemCount
+                    const fromPrepaid = o.prepaidLines > 0
                     return (
                       <tr
-                        key={row.key}
+                        key={o.id}
                         className="border-b border-slate-100 last:border-0 [&>td]:text-center"
                       >
                         <td className="whitespace-nowrap px-3 py-2 text-slate-500">
-                          {formatDatePart(o.created_at)}
+                          {formatDatePart(o.at)}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2 text-slate-500">
                           {o.routeDate ? formatDateShort(o.routeDate) : '—'}
                         </td>
                         <td className="px-3 py-2 font-medium text-slate-800">
-                          {orderClientName(o)}
+                          {o.clientName}
                         </td>
                         <td className="px-3 py-2 text-slate-600">
                           {o.driverName ?? '—'}
@@ -685,13 +674,7 @@ export default function OrdersReportPage() {
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2 text-slate-600">
-                          {isFullyPrepaid(o)
-                            ? 'Prepago'
-                            : o.paid
-                              ? orderPaymentList(o)
-                                  .map((p) => PAYMENT_LABELS[p.method])
-                                  .join(' + ')
-                              : '—'}
+                          {reportPaymentLabel(o, '—')}
                         </td>
                       </tr>
                     )
@@ -747,9 +730,11 @@ function CashFlowTab({
   // Mostrar los pedidos aún NO pagados (por cobrar). Apagado por defecto.
   const [showUnpaid, setShowUnpaid] = useState(false)
 
-  const ordersQuery = useQuery({
-    queryKey: ['orders', 'report', range],
-    queryFn: () => listOrders(range),
+  // Ingresos de pedidos ya sumados por método EN EL SERVIDOR (no se descargan
+  // los pedidos: "Todo el historial" pesa lo mismo que un mes).
+  const cashQuery = useQuery({
+    queryKey: ['orders', 'cash-summary', range],
+    queryFn: () => getOrdersCashSummary(range),
     placeholderData: keepPreviousData,
   })
   const costsQuery = useQuery({
@@ -764,32 +749,20 @@ function CashFlowTab({
     queryFn: listUnpaidOrders,
     enabled: showUnpaid,
   })
-  const orders = useMemo(() => ordersQuery.data ?? [], [ordersQuery.data])
+  const cash = cashQuery.data
   const costs = useMemo(() => costsQuery.data ?? [], [costsQuery.data])
   // Algún dato aún es del período anterior (o no llega): ingresos y egresos
   // se muestran juntos recién cuando TODO corresponde al período elegido.
   const refreshing =
-    isRefreshing(ordersQuery, costsQuery, unpaidQuery) || prepaymentsLoading
+    isRefreshing(cashQuery, costsQuery, unpaidQuery) || prepaymentsLoading
 
   const income = useMemo(() => {
-    let efectivo = 0
-    let transferencia = 0
-    let tarjeta = 0
-    let otros = 0
-    for (const o of orders) {
-      if (!o.paid) continue
-      const date = toLocalDateStr(o.created_at)
-      if (fromDate && date < fromDate) continue
-      if (toDate && date > toDate) continue
-      const e = paidWithMethod(o, 'efectivo')
-      const t = paidWithMethod(o, 'transferencia')
-      const k = paidWithMethod(o, 'tarjeta')
-      efectivo += e
-      transferencia += t
-      tarjeta += k
-      // Cualquier remanente sin método (pedidos antiguos) va a "otros".
-      otros += Math.max(0, Number(o.paid_amount ?? o.total) - (e + t + k))
-    }
+    // Pedidos pagados: sumados por método en el servidor (lo que no calza con
+    // ningún método —pedidos antiguos— viene en "otros").
+    let efectivo = cash?.efectivo ?? 0
+    let transferencia = cash?.transferencia ?? 0
+    let tarjeta = cash?.tarjeta ?? 0
+    let otros = cash?.otros ?? 0
     // Prepagos: el ingreso cuenta en su FECHA DE PAGO (aunque después se
     // anule: la devolución se registra aparte, en su propia fecha).
     for (const p of prepayments) {
@@ -811,7 +784,7 @@ function CashFlowTab({
       otros,
       total: efectivo + transferencia + tarjeta + otros,
     }
-  }, [orders, prepayments, fromDate, toDate])
+  }, [cash, prepayments, fromDate, toDate])
 
   // Devoluciones de prepagos anulados: egreso en la FECHA DE LA DEVOLUCIÓN.
   const refunds = useMemo(() => {
@@ -871,7 +844,35 @@ function CashFlowTab({
     return { rows, total }
   }, [unpaidQuery.data])
 
-  function exportPdf() {
+  // El detalle por fecha del PDF necesita cada pedido pagado: se piden sólo al
+  // exportar (con tope, para no armar un PDF gigante).
+  const [exportError, setExportError] = useState<string | null>(null)
+  const [exporting, setExporting] = useState(false)
+
+  async function exportPdf() {
+    if (exporting) return
+    const paidCount = cash?.count ?? 0
+    if (paidCount > MAX_PDF_ROWS) {
+      setExportError(
+        `Son ${paidCount.toLocaleString('es-CL')} pedidos pagados en el período: demasiados para el detalle del PDF (máximo ${MAX_PDF_ROWS.toLocaleString('es-CL')}). Acota el período.`
+      )
+      return
+    }
+    setExportError(null)
+    setExporting(true)
+    let paidOrders: ReportOrderRow[]
+    try {
+      const res = await getOrdersReport(
+        { from: fromDate, to: toDate, paid: true, status: null },
+        null
+      )
+      paidOrders = res.rows.filter((x): x is ReportOrderRow => x.kind === 'order')
+    } catch (e) {
+      setExportError(`No se pudo preparar el PDF: ${(e as Error).message}`)
+      setExporting(false)
+      return
+    }
+    setExporting(false)
     const periodo =
       fromDate || toDate
         ? `Período: ${fromDate || 'inicio'} a ${toDate || 'hoy'}`
@@ -918,13 +919,10 @@ function CashFlowTab({
     const short = (d: string) => d.split('-').reverse().join('-')
     type Mov = { date: string; tipo: string; detalle: string; monto: string }
     const movimientos: Mov[] = []
-    for (const o of orders) {
-      if (!o.paid) continue
+    for (const o of paidOrders) {
       // Entregas 100% prepagadas ($0): su ingreso ya está en el prepago.
       if (Number(o.paid_amount ?? o.total) === 0) continue
-      const date = toLocalDateStr(o.created_at)
-      if (fromDate && date < fromDate) continue
-      if (toDate && date > toDate) continue
+      const date = toLocalDateStr(o.at)
       const metodo =
         orderPaymentList(o)
           .map((p) => PAYMENT_LABELS[p.method])
@@ -932,7 +930,7 @@ function CashFlowTab({
       movimientos.push({
         date,
         tipo: 'Ingreso',
-        detalle: `${orderClientName(o)} · ${metodo}`,
+        detalle: `${o.clientName} · ${metodo}`,
         monto: formatMoney(Number(o.paid_amount ?? o.total)),
       })
     }
@@ -998,10 +996,12 @@ function CashFlowTab({
   exportRef.current = exportPdf
   useEffect(() => {
     registerExporter(
-      hasData && !refreshing ? () => exportRef.current() : null
+      hasData && !refreshing && !exporting
+        ? () => void exportRef.current()
+        : null
     )
     return () => registerExporter(null)
-  }, [hasData, refreshing, registerExporter])
+  }, [hasData, refreshing, exporting, registerExporter])
 
   return (
     <div>
@@ -1037,7 +1037,28 @@ function CashFlowTab({
         </label>
       </Card>
 
-      <LoadingArea loading={refreshing}>
+      {exporting && (
+        <p className="mb-3 text-sm text-slate-500">Preparando PDF…</p>
+      )}
+      {exportError && (
+        <p className="mb-3 text-sm text-red-600">{exportError}</p>
+      )}
+      {cashQuery.isError && (
+        <div className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+          <span>
+            No se pudieron cargar los ingresos:{' '}
+            {(cashQuery.error as Error).message}
+          </span>
+          <Button
+            variant="secondary"
+            onClick={() => cashQuery.refetch()}
+            disabled={cashQuery.isFetching}
+          >
+            Reintentar
+          </Button>
+        </div>
+      )}
+      <LoadingArea loading={refreshing && !cashQuery.isError}>
       {/* KPIs */}
       <div
         className={`mb-4 grid gap-3 sm:grid-cols-2 ${

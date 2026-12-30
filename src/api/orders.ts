@@ -101,6 +101,203 @@ export async function listOrders(range: DateRange = ALL_TIME): Promise<OrderDeta
   return all
 }
 
+/** Filtros del reporte de pedidos (se aplican EN EL SERVIDOR). */
+export interface OrdersReportFilters {
+  /** Rango por fecha de creación (pedidos) / de pago (prepagos), 'YYYY-MM-DD'; '' = sin límite. */
+  from: string
+  to: string
+  clientId?: string | null
+  driverId?: string | null
+  method?: PaymentMethod | null
+  paid?: boolean | null
+  /** null = todos; 'prepaid' = sólo compras de prepago. */
+  status?: OrderStatus | 'prepaid' | null
+}
+
+/** Fila de pedido del reporte: lo justo para la tabla (sin dirección ni productos). */
+export interface ReportOrderRow {
+  kind: 'order'
+  id: string
+  at: string // fecha de creación
+  client_id: string | null
+  clientName: string
+  status: OrderStatus
+  total: number
+  paid: boolean
+  payment_method: PaymentMethod | null
+  paid_amount: number | null
+  payments: OrderPayment[] | null
+  driverId: string | null
+  driverName: string | null
+  routeDate: string | null
+  itemCount: number
+  lineCount: number
+  /** Líneas que salen de un prepago (valen $0). */
+  prepaidLines: number
+}
+
+/** Compra de prepago en el reporte (el dinero entra en su fecha de pago). */
+export interface ReportPrepaymentRow {
+  kind: 'prepayment'
+  id: string
+  at: string // fecha de pago
+  clientName: string
+  total: number
+  refundedAt: string | null
+  payments: OrderPayment[]
+  itemCount: number
+}
+
+export type ReportRow = ReportOrderRow | ReportPrepaymentRow
+
+export interface OrdersReportResult {
+  orderCount: number
+  prepaymentCount: number
+  /** Pedidos + prepagos vigentes de TODO el resultado (no sólo la página). */
+  total: number
+  /** Repartidores con pedidos en el período (para el filtro). */
+  drivers: { id: string; name: string }[]
+  rows: ReportRow[]
+}
+
+const num = (v: unknown) => (v == null ? 0 : Number(v))
+
+function rangeParams(from: string, to: string) {
+  return {
+    p_from: from ? localDayStartISO(from) : null,
+    p_to: to ? localNextDayStartISO(to) : null,
+  }
+}
+
+/**
+ * Reporte de pedidos filtrado, contado, sumado y paginado EN EL SERVIDOR
+ * (función SQL orders_report): trae sólo la página pedida más los totales, así
+ * "Todo el historial" pesa lo mismo que un mes. limit null = todas las filas
+ * (para exportar).
+ */
+export async function getOrdersReport(
+  f: OrdersReportFilters,
+  limit: number | null,
+  offset = 0
+): Promise<OrdersReportResult> {
+  const { data, error } = await supabase.rpc('orders_report', {
+    ...rangeParams(f.from, f.to),
+    p_client: f.clientId || null,
+    p_driver: f.driverId || null,
+    p_method: f.method ?? null,
+    p_paid: f.paid ?? null,
+    p_status: f.status ?? null,
+    p_limit: limit,
+    p_offset: offset,
+  })
+  if (error) throw error
+  type Raw = Record<string, unknown>
+  const d = (data ?? {}) as {
+    order_count?: number
+    prepayment_count?: number
+    total?: number | string
+    drivers?: { id: string; name: string }[]
+    rows?: Raw[]
+  }
+  const rows: ReportRow[] = (d.rows ?? []).map((r) =>
+    r.kind === 'prepayment'
+      ? {
+          kind: 'prepayment',
+          id: r.id as string,
+          at: r.at as string,
+          clientName: (r.client_name as string) || 'Cliente',
+          total: num(r.total),
+          refundedAt: (r.refunded_at as string | null) ?? null,
+          payments: (r.payments as OrderPayment[] | null) ?? [],
+          itemCount: num(r.item_count),
+        }
+      : {
+          kind: 'order',
+          id: r.id as string,
+          at: r.at as string,
+          client_id: (r.client_id as string | null) ?? null,
+          clientName: r.client_name as string,
+          status: r.status as OrderStatus,
+          total: num(r.total),
+          paid: Boolean(r.paid),
+          payment_method: (r.payment_method as PaymentMethod | null) ?? null,
+          paid_amount: r.paid_amount == null ? null : num(r.paid_amount),
+          payments: (r.payments as OrderPayment[] | null) ?? null,
+          driverId: (r.driver_id as string | null) ?? null,
+          driverName: (r.driver_name as string | null) ?? null,
+          routeDate: (r.route_date as string | null) ?? null,
+          itemCount: num(r.item_count),
+          lineCount: num(r.line_count),
+          prepaidLines: num(r.prepaid_lines),
+        }
+  )
+  return {
+    orderCount: num(d.order_count),
+    prepaymentCount: num(d.prepayment_count),
+    total: num(d.total),
+    drivers: d.drivers ?? [],
+    rows,
+  }
+}
+
+export interface OrdersCashSummary {
+  efectivo: number
+  transferencia: number
+  tarjeta: number
+  /** Monto pagado sin método reconocible (pedidos antiguos). */
+  otros: number
+  /** Cantidad de pedidos pagados del rango. */
+  count: number
+}
+
+/** Ingresos de pedidos pagados del rango, sumados por método EN EL SERVIDOR. */
+export async function getOrdersCashSummary(
+  range: DateRange
+): Promise<OrdersCashSummary> {
+  const { data, error } = await supabase.rpc(
+    'orders_cash_summary',
+    rangeParams(range.from, range.to)
+  )
+  if (error) throw error
+  const d = (data ?? {}) as Record<string, unknown>
+  return {
+    efectivo: num(d.efectivo),
+    transferencia: num(d.transferencia),
+    tarjeta: num(d.tarjeta),
+    otros: num(d.otros),
+    count: num(d.count),
+  }
+}
+
+/**
+ * Detalle completo (teléfono, dirección, productos) de pedidos puntuales, para
+ * exportar el reporte. Se pide por ids en tandas paralelas: sólo lo que se
+ * exporta, no todo el período.
+ */
+export async function listReportOrderDetails(
+  ids: string[]
+): Promise<Map<string, OrderDetail>> {
+  const CHUNK = 100 // ~3,7 KB de ids por URL
+  const PARALLEL = 6
+  const parts: string[][] = []
+  for (let i = 0; i < ids.length; i += CHUNK) parts.push(ids.slice(i, i + CHUNK))
+  const out = new Map<string, OrderDetail>()
+  for (let i = 0; i < parts.length; i += PARALLEL) {
+    const results = await Promise.all(
+      parts.slice(i, i + PARALLEL).map(async (part) => {
+        const { data, error } = await supabase
+          .from('orders')
+          .select(REPORT_ORDER_FIELDS)
+          .in('id', part)
+        if (error) throw error
+        return (data ?? []) as unknown as OrderDetail[]
+      })
+    )
+    for (const batch of results) for (const o of batch) out.set(o.id, o)
+  }
+  return out
+}
+
 /**
  * Pedidos de las rutas cuya FECHA DE RUTA cae en el rango (Entregas y reporte
  * de Repartidores filtran así). Se resuelven las rutas del rango y luego sus

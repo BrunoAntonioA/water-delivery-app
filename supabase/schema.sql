@@ -2213,3 +2213,183 @@ create policy "company_role_modules_read" on company_role_modules for select
 drop policy if exists "company_role_modules_superadmin" on company_role_modules;
 create policy "company_role_modules_superadmin" on company_role_modules for all
   using (is_superadmin()) with check (is_superadmin());
+
+-- ============================================================================
+-- Reportes → Pedidos: filtrado, conteo, total y paginación EN EL SERVIDOR.
+-- Mezcla pedidos (por fecha de creación) y compras de prepago (por fecha de
+-- pago; el dinero entra ahí) y devuelve sólo la página pedida, así "Todo el
+-- historial" cuesta lo mismo que un mes. Un único valor jsonb:
+--   { order_count, prepayment_count, total, drivers: [{id,name}], rows: [...] }
+-- total = pedidos + prepagos vigentes (un prepago anulado se devolvió).
+-- Rango [p_from, p_to) en timestamptz (el día local lo calcula la app); null =
+-- sin límite. p_status: null | 'ordered' | 'delivered' | 'prepaid' (sólo
+-- prepagos). p_limit null = todas las filas (para exportar).
+-- security invoker: aplica el RLS de cada tabla (el repartidor sólo ve lo suyo).
+create or replace function public.orders_report(
+  p_from   timestamptz default null,
+  p_to     timestamptz default null,
+  p_client uuid        default null,
+  p_driver uuid        default null,
+  p_method text        default null,
+  p_paid   boolean     default null,
+  p_status text        default null,
+  p_limit  int         default 15,
+  p_offset int         default 0
+)
+returns jsonb
+language sql stable security invoker set search_path = public as $$
+  with base as (
+    -- Pedidos del rango con su ruta (sólo con el filtro de fecha: de aquí sale
+    -- también la lista de repartidores del período).
+    select o.id, o.created_at, o.client_id, o.status, o.total, o.paid,
+           o.payment_method, o.paid_amount, o.payments,
+           case
+             when c.id is not null
+               then btrim(coalesce(c.name, '') || ' ' || coalesce(c.surname, ''))
+             else coalesce(nullif(btrim(o.customer_name), ''), 'Venta rápida')
+           end as client_name,
+           r.driver_id,
+           coalesce(nullif(pr.full_name, ''), pr.email) as driver_name,
+           r.route_date
+    from orders o
+    left join clients c on c.id = o.client_id
+    left join route_stops s on s.order_id = o.id
+    left join routes r on r.id = s.route_id
+    left join profiles pr on pr.id = r.driver_id
+    where o.company_id = current_company_id()
+      and (p_from is null or o.created_at >= p_from)
+      and (p_to   is null or o.created_at <  p_to)
+  ),
+  ord as (
+    select * from base
+    where (p_client is null or client_id = p_client)
+      and (p_driver is null or driver_id = p_driver)
+      and (p_method is null or payment_method::text = p_method)
+      and (p_paid   is null or paid = p_paid)
+      and (p_status is null or status::text = p_status)
+  ),
+  pre as (
+    -- Prepagos: sin repartidor ni estado de entrega, y siempre pagados.
+    select p.id, p.paid_at, p.total, p.refunded_at, p.payments,
+           btrim(coalesce(c.name, '') || ' ' || coalesce(c.surname, '')) as client_name
+    from prepayments p
+    left join clients c on c.id = p.client_id
+    where p.company_id = current_company_id()
+      and p_driver is null
+      and p_paid is distinct from false
+      and (p_status is null or p_status = 'prepaid')
+      and (p_from   is null or p.paid_at >= p_from)
+      and (p_to     is null or p.paid_at <  p_to)
+      and (p_client is null or p.client_id = p_client)
+      and (p_method is null or exists (
+            select 1 from jsonb_array_elements(p.payments) x
+            where x->>'method' = p_method))
+  ),
+  page as (
+    select * from (
+      select 'order' as kind, id, created_at as at from ord
+      union all
+      select 'prepayment', id, paid_at from pre
+    ) u
+    order by at desc, id
+    limit p_limit offset greatest(p_offset, 0)
+  ),
+  page_rows as (
+    select pg.at, pg.id,
+      case when pg.kind = 'order' then
+        jsonb_build_object(
+          'kind', 'order', 'id', o.id, 'at', o.created_at,
+          'client_id', o.client_id, 'client_name', o.client_name,
+          'status', o.status, 'total', o.total, 'paid', o.paid,
+          'payment_method', o.payment_method, 'paid_amount', o.paid_amount,
+          'payments', o.payments,
+          'driver_id', o.driver_id, 'driver_name', o.driver_name,
+          'route_date', o.route_date,
+          'item_count', coalesce(oi.qty, 0),
+          'line_count', coalesce(oi.lines, 0),
+          'prepaid_lines', coalesce(oi.prepaid, 0))
+      else
+        jsonb_build_object(
+          'kind', 'prepayment', 'id', p.id, 'at', p.paid_at,
+          'client_name', p.client_name, 'total', p.total,
+          'refunded_at', p.refunded_at, 'payments', p.payments,
+          'item_count', coalesce(pi.qty, 0))
+      end as j
+    from page pg
+    left join ord o on pg.kind = 'order' and o.id = pg.id
+    left join pre p on pg.kind = 'prepayment' and p.id = pg.id
+    left join lateral (
+      select sum(x.quantity) as qty, count(*) as lines,
+             count(x.prepayment_id) as prepaid
+      from order_items x where x.order_id = o.id
+    ) oi on true
+    left join lateral (
+      select sum(x.quantity) as qty from prepayment_items x
+      where x.prepayment_id = p.id
+    ) pi on true
+  )
+  select jsonb_build_object(
+    'order_count', (select count(*) from ord),
+    'prepayment_count', (select count(*) from pre),
+    'total', coalesce((select sum(total) from ord), 0)
+           + coalesce((select sum(total) from pre where refunded_at is null), 0),
+    'drivers', coalesce((
+      select jsonb_agg(jsonb_build_object('id', d.driver_id, 'name', d.driver_name)
+                       order by d.driver_name)
+      from (select distinct driver_id, coalesce(driver_name, 'Sin nombre') as driver_name
+            from base where driver_id is not null) d
+    ), '[]'::jsonb),
+    'rows', coalesce((select jsonb_agg(j order by at desc, id) from page_rows), '[]'::jsonb)
+  )
+$$;
+
+grant execute on function public.orders_report(timestamptz, timestamptz, uuid, uuid, text, boolean, text, int, int) to authenticated;
+
+-- Reportes → Flujo de caja: ingresos de pedidos PAGADOS del rango (por fecha de
+-- creación) sumados por método, igual que la app: usa el desglose `payments` si
+-- existe; si no, el método principal con paid_amount (o el total). Lo que no
+-- calza con ningún método (pedidos antiguos) va a "otros".
+create or replace function public.orders_cash_summary(
+  p_from timestamptz default null,
+  p_to   timestamptz default null
+)
+returns jsonb
+language sql stable security invoker set search_path = public as $$
+  with o as (
+    select coalesce(o.paid_amount, o.total) as amount,
+           case
+             when jsonb_typeof(o.payments) = 'array' and jsonb_array_length(o.payments) > 0
+               then o.payments
+             when o.payment_method is not null
+               then jsonb_build_array(jsonb_build_object(
+                      'method', o.payment_method,
+                      'amount', coalesce(o.paid_amount, o.total)))
+             else '[]'::jsonb
+           end as pays
+    from orders o
+    where o.company_id = current_company_id()
+      and o.paid
+      and (p_from is null or o.created_at >= p_from)
+      and (p_to   is null or o.created_at <  p_to)
+  ),
+  m as (
+    select amount,
+      coalesce((select sum((x->>'amount')::numeric) from jsonb_array_elements(pays) x
+                where x->>'method' = 'efectivo'), 0) as e,
+      coalesce((select sum((x->>'amount')::numeric) from jsonb_array_elements(pays) x
+                where x->>'method' = 'transferencia'), 0) as t,
+      coalesce((select sum((x->>'amount')::numeric) from jsonb_array_elements(pays) x
+                where x->>'method' = 'tarjeta'), 0) as k
+    from o
+  )
+  select jsonb_build_object(
+    'efectivo', coalesce(sum(e), 0),
+    'transferencia', coalesce(sum(t), 0),
+    'tarjeta', coalesce(sum(k), 0),
+    'otros', coalesce(sum(greatest(0, amount - (e + t + k))), 0),
+    'count', count(*)
+  )
+  from m
+$$;
+
+grant execute on function public.orders_cash_summary(timestamptz, timestamptz) to authenticated;
